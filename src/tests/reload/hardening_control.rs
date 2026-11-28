@@ -481,9 +481,12 @@ async fn medium_low_config_consistency_version_exhaustion_waker_drop_and_shared_
 
     struct PanicOnDropWake {
         dropped: Arc<AtomicUsize>,
+        woken: AtomicUsize,
     }
     impl Wake for PanicOnDropWake {
-        fn wake(self: Arc<Self>) {}
+        fn wake(self: Arc<Self>) {
+            self.woken.fetch_add(1, Ordering::Relaxed);
+        }
     }
     impl Drop for PanicOnDropWake {
         fn drop(&mut self) {
@@ -494,6 +497,7 @@ async fn medium_low_config_consistency_version_exhaustion_waker_drop_and_shared_
 
     let waker = Waker::from(Arc::new(PanicOnDropWake {
         dropped: Arc::clone(&dropped_flag),
+        woken: AtomicUsize::new(0),
     }));
     let mut cx = Context::from_waker(&waker);
     assert!(lease.poll_cancelled(&mut cx).is_pending());

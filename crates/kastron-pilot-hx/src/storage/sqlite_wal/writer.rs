@@ -96,12 +96,7 @@ struct QueueDepthGuard {
 
 impl Drop for QueueDepthGuard {
     fn drop(&mut self) {
-        let _ =
-            self.stats
-                .write_queue_depth
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                    Some(cur.saturating_sub(1))
-                });
+        self.stats.decrement_write_queue_depth();
     }
 }
 
@@ -262,20 +257,12 @@ impl SingleWriter {
         match self.tx.try_send(WriteCommand::Task(task)) {
             Ok(()) => {}
             Err(mpsc::TrySendError::Full(_)) => {
-                let _ = self.stats.write_queue_depth.fetch_update(
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                    |cur| Some(cur.saturating_sub(1)),
-                );
+                self.stats.decrement_write_queue_depth();
                 self.stats.write_overloads.fetch_add(1, Ordering::AcqRel);
                 return Err(PilotError::overloaded(retry_after_secs));
             }
             Err(mpsc::TrySendError::Disconnected(_)) => {
-                let _ = self.stats.write_queue_depth.fetch_update(
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                    |cur| Some(cur.saturating_sub(1)),
-                );
+                self.stats.decrement_write_queue_depth();
                 return Err(PilotError::storage_unavailable(StorageErrorKind::Closed, 1));
             }
         }

@@ -505,18 +505,25 @@ impl SessionRuntimeStats {
 
         let sample_us = elapsed.as_micros().min(u64::MAX as u128) as u64;
         let alpha = self.ewma_alpha;
-        let _ = self
-            .ewma_latency_us
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |prev| {
-                if prev == 0 {
-                    Some(sample_us.max(1))
-                } else {
-                    let next = (alpha * (sample_us as f64) + (1.0 - alpha) * (prev as f64))
-                        .round()
-                        .max(1.0) as u64;
-                    Some(next)
-                }
-            });
+        let mut prev = self.ewma_latency_us.load(Ordering::Acquire);
+        loop {
+            let next = if prev == 0 {
+                sample_us.max(1)
+            } else {
+                (alpha * (sample_us as f64) + (1.0 - alpha) * (prev as f64))
+                    .round()
+                    .max(1.0) as u64
+            };
+            match self.ewma_latency_us.compare_exchange_weak(
+                prev,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => prev = actual,
+            }
+        }
         transport_consec
     }
 

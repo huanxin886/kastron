@@ -59,23 +59,24 @@ static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// 定位当前构建产物目录下的真实 `echo_sidecar.exe` 可执行文件。
 ///
-/// 集成测试进程位于 `<target>/<profile>/deps/<test>-<hash>.exe`，
-/// 对应的示例二进制位于 `<target>/<profile>/examples/echo_sidecar.exe`。
+/// 兼容 Cargo 1.85（`<target>/<profile>/deps/<test>.exe`）与 Cargo 1.100+
+/// （`<target>/<profile>/build/<crate>/<hash>/out/<test>.exe`）两种目录布局，
+/// 沿当前测试可执行文件的祖先目录向上查找对应的 `<profile>/examples/echo_sidecar.exe`。
 pub fn echo_sidecar_exe() -> PathBuf {
     let current = std::env::current_exe().expect("locate current test executable");
-    let deps_dir = current.parent().expect("test executable parent dir");
-    let profile_dir = if deps_dir.file_name().is_some_and(|name| name == "deps") {
-        deps_dir.parent().expect("profile dir")
-    } else {
-        deps_dir
-    };
-    let candidate = profile_dir.join("examples").join("echo_sidecar.exe");
-    assert!(
-        candidate.is_file(),
-        "echo_sidecar example binary not found at {}; run `cargo test -p kastron-plugin-ipc --all-features` or `cargo build -p kastron-plugin-ipc --example echo_sidecar`",
-        candidate.display()
+    if let Some(found) = current
+        .parent()
+        .into_iter()
+        .flat_map(Path::ancestors)
+        .map(|dir| dir.join("examples").join("echo_sidecar.exe"))
+        .find(|candidate| candidate.is_file())
+    {
+        return found;
+    }
+    panic!(
+        "echo_sidecar example binary not found in any ancestor examples/ of {}; run `cargo test -p kastron-plugin-ipc --all-features` or `cargo build -p kastron-plugin-ipc --example echo_sidecar`",
+        current.display()
     );
-    candidate
 }
 
 /// 构造带真实 SHA-256 摘要校验的 `echo_sidecar.exe` 二进制策略。

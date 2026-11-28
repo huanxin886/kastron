@@ -135,6 +135,22 @@ impl WalStats {
         }
     }
 
+    pub(crate) fn decrement_write_queue_depth(&self) {
+        let mut cur = self.write_queue_depth.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_sub(1);
+            match self.write_queue_depth.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
     pub(crate) fn observe_wal_bytes(&self, bytes: u64) {
         self.peak_wal_bytes.fetch_max(bytes, Ordering::AcqRel);
     }

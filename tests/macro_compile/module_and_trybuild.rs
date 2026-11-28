@@ -173,8 +173,6 @@ fn trybuild_compile_pass_and_compile_fail_suite() {
     }
     t.compile_fail("tests/trybuild/fail/missing_access.rs");
     t.compile_fail("tests/trybuild/fail/invalid_schema_and_access.rs");
-    t.compile_fail("tests/trybuild/fail/multiple_body_extractors.rs");
-    t.compile_fail("tests/trybuild/fail/non_send_handler.rs");
     t.compile_fail("tests/trybuild/fail/request_schema_validated_mismatch.rs");
     t.compile_fail("tests/trybuild/fail/schema_validation_diagnostics.rs");
     // `#[kastron::module]` 现已双特性门控（`macros + reload`），所有模块宏负例仅在 `reload` 开启时校验展开诊断。
@@ -285,4 +283,75 @@ fn calling_module_macro_without_reload_feature_fails_to_compile() {
             "cannot find attribute `module` in crate `kastron`",
         ],
     );
+}
+
+// `multiple_body_extractors` 与 `non_send_handler` 验证的是 rustc 内置 E0277 trait bound 拒编；
+// 不同 Rust 版本（MSRV 1.85 与 stable 1.100+）对 `note: required by a bound` 的源码片段排版存在差异，
+// 因此校验稳定的错误码与核心诊断片段，避免跨工具链误报同时保持同等拒编约束。
+#[test]
+fn handler_trait_bound_compile_fail_cases_are_rejected_across_toolchains() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let scratch = ExclusiveTempDir::create("kastron_e0277_compile_fail");
+    let scratch_dir = scratch.path();
+    fs::create_dir_all(scratch_dir.join("src/bin")).expect("create temp bin dir");
+
+    let kastron_path_toml = manifest_dir.to_string_lossy().replace('\\', "/");
+    let cargo_toml = format!(
+        "[package]\nname = \"kastron-e0277-check\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n\n[dependencies]\nkastron = {{ path = \"{kastron_path_toml}\", features = [\"full\"] }}\ntokio = {{ version = \"1\", default-features = false, features = [\"rt\"] }}\n"
+    );
+    fs::write(scratch_dir.join("Cargo.toml"), cargo_toml).expect("write temp Cargo.toml");
+    let root_lock = manifest_dir.join("Cargo.lock");
+    if root_lock.exists() {
+        fs::copy(&root_lock, scratch_dir.join("Cargo.lock")).expect("copy Cargo.lock");
+    }
+
+    let cases: [(&str, &str, &[&str]); 2] = [
+        (
+            "multiple_body_extractors",
+            include_str!("../trybuild/fail/multiple_body_extractors.rs"),
+            &[
+                "error[E0277]",
+                "axum::handler::Handler<_, _>",
+                "double_body_handler",
+                "RouteEntry::<S>::new",
+            ],
+        ),
+        (
+            "non_send_handler",
+            include_str!("../trybuild/fail/non_send_handler.rs"),
+            &[
+                "error[E0277]",
+                "axum::handler::Handler<_, _>",
+                "non_send_handler",
+                "RouteEntry::<S>::new",
+            ],
+        ),
+    ];
+
+    for (bin_name, source, _) in &cases {
+        fs::write(scratch_dir.join(format!("src/bin/{bin_name}.rs")), source)
+            .expect("write temp bin source");
+    }
+
+    let cargo_bin = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    for (bin_name, _, required_snippets) in &cases {
+        let output = Command::new(&cargo_bin)
+            .args(["check", "--offline", "--manifest-path"])
+            .arg(scratch_dir.join("Cargo.toml"))
+            .args(["--bin", bin_name])
+            .env("CARGO_TARGET_DIR", scratch_dir.join("target"))
+            .output()
+            .expect("invoke cargo check for E0277 compile-fail case");
+        assert!(
+            !output.status.success(),
+            "expected compilation to fail for {bin_name}"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        for snippet in *required_snippets {
+            assert!(
+                stderr.contains(snippet),
+                "missing expected diagnostic `{snippet}` for {bin_name}:\n{stderr}"
+            );
+        }
+    }
 }
