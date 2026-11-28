@@ -1,0 +1,39 @@
+error: future cannot be sent between threads safely
+  --> tests/trybuild/fail/module_non_send_hook.rs:10:1
+   |
+10 | / #[kastron::module(
+11 | |     name = "non_send_init",
+12 | |     on_init = Self::init_non_send,
+13 | | )]
+   | |__^ future returned by `init_non_send` is not `Send`
+   |
+   = help: within `impl Future<Output = Result<(), KastronError>>`, the trait `Send` is not implemented for `Rc<std::string::String>`
+note: future is not `Send` as this value is used across an await
+  --> tests/trybuild/fail/module_non_send_hook.rs:19:34
+   |
+18 |         let local = Rc::new(String::from("not-send"));
+   |             ----- has type `Rc<std::string::String>` which is not `Send`
+19 |         tokio::task::yield_now().await;
+   |                                  ^^^^^ await occurs here, with `local` maybe used later
+   = note: required for the cast from `Pin<Box<impl Future<Output = Result<(), KastronError>>>>` to `Pin<Box<(dyn Future<Output = Result<(), KastronError>> + Send + '__kastron_mod)>>`
+   = note: this error originates in the attribute macro `kastron::module` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: future cannot be sent between threads safely
+  --> tests/trybuild/fail/module_non_send_hook.rs:25:1
+   |
+25 | / #[kastron::module(
+26 | |     name = "non_send_shutdown",
+27 | |     on_shutdown = Self::shutdown_non_send,
+28 | | )]
+   | |__^ future returned by `shutdown_non_send` is not `Send`
+   |
+   = help: within `impl Future<Output = Result<(), KastronError>>`, the trait `Send` is not implemented for `Rc<std::string::String>`
+note: future is not `Send` as this value is used across an await
+  --> tests/trybuild/fail/module_non_send_hook.rs:34:34
+   |
+33 |         let local = Rc::new(String::from("not-send"));
+   |             ----- has type `Rc<std::string::String>` which is not `Send`
+34 |         tokio::task::yield_now().await;
+   |                                  ^^^^^ await occurs here, with `local` maybe used later
+   = note: required for the cast from `Pin<Box<impl Future<Output = Result<(), KastronError>>>>` to `Pin<Box<(dyn Future<Output = Result<(), KastronError>> + Send + '__kastron_mod)>>`
+   = note: this error originates in the attribute macro `kastron::module` (in Nightly builds, run with -Z macro-backtrace for more info)

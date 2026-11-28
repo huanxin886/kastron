@@ -1,0 +1,858 @@
+# ==============================================================================
+# Kastron 统一配置模板（简体中文注释版，覆盖全部 11 个配置节）
+# ==============================================================================
+#
+# 配置加载与合并优先级（从低到高）：
+#   1. 内置安全默认值（KastronFileConfig::default）
+#   2. [server].preset 快捷容量预设（"2c2g" / "4c8g" / "8c16g" / "custom"，大小写不敏感且自动去空白）
+#   3. 本配置文件（TOML 或 JSON）中的显式字段
+#   4. 环境变量覆盖（前缀 KASTRON__，双下划线分隔层级，如 KASTRON__SERVER__MAX_BODY_BYTES=32MiB）
+#   5. 全量字段边界与跨段安全不变量强校验（validate()）
+#
+# 强约束说明：
+#   - 全 Schema 启用 deny_unknown_fields：任何拼写错误的字段都会在启动期立即报错（fail-closed）。
+#   - 单个配置文件默认读取上限为 2 MiB（UTF-8 无 BOM 编码），可通过 ConfigLoader::with_max_file_bytes() 调整。
+#   - 时长类型（HumanDuration）支持明确后缀组合字符串（ns / us / µs / ms / s / m / h / d，
+#     例如 "250ms"、"15m"、"1h30m"、"90d"）或非负整数（严格按毫秒解释）。
+#   - 字节类型（HumanBytes）支持二进制 IEC（KiB / MiB / GiB / TiB，1024 进制）、
+#     十进制 SI（B / KB / MB / GB / TB，1000 进制）或非负整数（字节数）。
+#   - 高级模块（openapi、reload、storage.sqlite_wal、wasm、ipc、cluster、deploy）在模板中
+#     默认安全关闭（enabled = false），并在注释中提供可直接按替换说明启用的完整独立示例块。
+#   - 本模板与 config/kastron.example.en-US.toml 保持 100% 配置值一致（零双语漂移）。
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 1. [server] 服务端监听地址与通用容量预算（RuntimeProfile）
+# ------------------------------------------------------------------------------
+[server]
+# 监听地址（IP:端口）。
+# 单位：SocketAddr 字符串 | 默认值："127.0.0.1:8080" | 范围：合法 IPv4/IPv6 SocketAddr
+# 调优建议：开发/本机代理使用 127.0.0.1:8080；容器或反向代理后端按需改为 0.0.0.0:8080。
+bind_addr = "127.0.0.1:8080"
+
+# 快捷容量预设，作为未显式覆盖的容量与 [timeouts] 参数底板（自动裁剪空白并规范为小写）。
+# 单位：枚举字符串 | 默认值："custom" | 合法值："custom" | "2c2g" | "4c8g" | "8c16g"
+# 调优建议：低配单机选 "2c2g"，常规生产选 "4c8g"，高配节点选 "8c16g"；任意预设均可在本文件局部覆写。
+preset = "custom"
+
+# Tokio 多线程工作线程数。
+# 单位：线程数（整数） | 默认值：4（2c2g=2, 4c8g=4, 8c16g=8） | 范围：>= 1
+# 调优建议：通常与容器/宿主机可用 vCPU 核心数保持一致，避免过高导致上下文切换抖动。
+worker_threads = 4
+
+# 允许同时维持的最大 TCP 连接数（含 Keep-Alive 空闲连接）。
+# 单位：连接数（整数） | 默认值：4096（2c2g=256, 4c8g=1024, 8c16g=4096） | 范围：1..=Semaphore::MAX_PERMITS
+# 调优建议：需小于进程文件描述符上限（ulimit -n），并预留存储/上游出站连接余量。
+max_connections = 4096
+
+# 允许同时在途执行的请求最大并发数。
+# 单位：请求数（整数） | 默认值：1024（2c2g=64, 4c8g=256, 8c16g=512） | 范围：1..=max_connections
+# 调优建议：CPU 密集或带单写者 SQLite 场景适当收紧（如 64-512），防止尾部延迟与内存峰值失控。
+max_concurrency = 1024
+
+# 达到 max_concurrency 后的有界排队槽位上限；设为 0 表示满载立即拒绝（返回 503 + Retry-After）。
+# 单位：请求数（整数） | 默认值：1024（2c2g=128, 4c8g=512, 8c16g=1024） | 范围：0..=Semaphore::MAX_PERMITS（且与 max_concurrency 相加不溢出）
+# 调优建议：一般设为 max_concurrency 的 1-2 倍；严格低延迟接口可设为 0 启用快速失败。
+max_wait_queue = 1024
+
+# 单次 HTTP 请求体最大允许字节数（已解除原 4 MiB 限制，支持自由放宽至 128 MiB）。
+# 单位：HumanBytes | 默认值："1MiB"（2c2g="256KiB", 4c8g="2MiB", 8c16g="2MiB"） | 范围：1B..=128MiB
+# 调优建议：常规 JSON API 保持 256KiB-2MiB；文件/批量导入接口可按需调至 16MiB-64MiB（最大 128MiB）。
+max_body_bytes = "1MiB"
+
+# 优雅停机或热发布切换时，在途请求排空的最大宽限期。
+# 单位：HumanDuration | 默认值："10s"（2c2g="5s", 4c8g="10s", 8c16g="15s"） | 范围：> 0 且 <= 365d
+# 调优建议：略大于正常接口 p99 耗时，且小于编排器（K8s terminationGracePeriodSeconds）超时。
+drain_grace_period = "10s"
+
+# 单进程峰值常驻内存（RSS）预算参考目标。
+# 单位：HumanBytes | 默认值："512MiB"（2c2g="128MiB", 4c8g="512MiB", 8c16g="2GiB"） | 范围：>= 16MiB
+# 调优建议：为宿主机 OS Page Cache 与 SQLite/WASM 运行时预留充足余量，一般设为机器内存的 10%-25%。
+peak_rss_target_bytes = "512MiB"
+
+# ------------------------------------------------------------------------------
+# 2. [timeouts] HTTP 边界与流式超时预算
+# ------------------------------------------------------------------------------
+[timeouts]
+# 读取完整 HTTP 请求头的超时时间（防御 Slowloris 慢速头攻击）。
+# 单位：HumanDuration | 默认值："10s"（全预设默认 "10s"） | 范围：> 0 且 <= 365d
+# 调优建议：公网直连建议 5s-10s；内网可信网关可按需保持 10s。
+header_read = "10s"
+
+# 请求体帧读取空闲超时：每收到一个非空数据帧即重置计时（非完整请求体总时限）。
+# 单位：HumanDuration | 默认值："15s"（2c2g="15s", 4c8g="30s", 8c16g="60s"） | 范围：> 0 且 <= 365d
+# 调优建议：弱网大包上传场景适当调大（30s-60s），同时借助 max_body_bytes 封顶单次总大小。
+body_read = "15s"
+
+# 业务 Handler 生成响应头（TTFB）的最大超时时间。
+# 单位：HumanDuration | 默认值："30s"（2c2g="15s", 4c8g="30s", 8c16g="60s"） | 范围：> 0 且 <= 365d
+# 调优建议：应覆盖下游依赖超时总预算并留出少量缓冲，避免无界悬挂。
+handler_header = "30s"
+
+# 流式响应（如 SSE / chunked stream）在无数据帧传输时的最大空闲超时。
+# 单位：HumanDuration | 默认值："60s"（2c2g="30s", 4c8g="60s", 8c16g="120s"） | 范围：> 0 且 <= 365d
+# 调优建议：长连接 SSE 场景请配合服务端心跳帧周期，确保 idle 超时大于 2 倍心跳间隔。
+stream_idle = "60s"
+
+# ------------------------------------------------------------------------------
+# 3. [auth] API Key 与可选双因子 TOTP 鉴权入口配置
+# ------------------------------------------------------------------------------
+[auth]
+# 是否启用统一鉴权策略构建（设为 false 时 to_api_key_header_source / to_hx_auth_policy 返回 Ok(None)）。
+# 单位：布尔值 | 默认值：true | 范围：true / false
+# 调优建议：生产环境保持 true；仅在纯公开静态/健康检查原型服务中考虑关闭。
+enabled = true
+
+# 提取 API Key 的自定义 HTTP 请求头名称（不区分大小写，自动规范为小写；HxApiKeyTotpVerifier 实际按此字段提取）。
+# 单位：HTTP HeaderName 字符串 | 默认值："x-api-key" | 约束：非空、合法 HeaderName、禁止 "authorization"、不得与 totp_header 同名
+# 调优建议：建议保留标准前缀 x-*；如需同时兼容 Authorization: Bearer，请使用下方 allow_bearer_fallback。
+api_key_header = "x-api-key"
+
+# 未提供 api_key_header 时，是否允许回退读取 Authorization: Bearer <token>（设为 false 时严格拒收 Bearer）。
+# 单位：布尔值 | 默认值：true | 范围：true / false
+# 调优建议：严格内部机器对机器 API 可设为 false，统一强制走专用自定义请求头。
+allow_bearer_fallback = true
+
+# 提取双因子 TOTP 验证码的自定义 HTTP 请求头名称（HxApiKeyTotpVerifier 实际按此字段提取）。
+# 单位：HTTP HeaderName 字符串 | 默认值："x-totp-token" | 约束：非空、合法 HeaderName、禁止 "authorization"、不得与 api_key_header 同名
+# 调优建议：启用 require_totp = true 时客户端须同时携带此请求头。
+totp_header = "x-totp-token"
+
+# 是否强制要求双因子 TOTP 校验（注意：AuthConfig 默认 false，而代码侧 HxAuthPolicy::default() 默认 true；
+# 调用 to_hx_auth_policy() 时会如实透传本配置文件中的全部 5 项鉴权字段）。
+# 单位：布尔值 | 默认值：false | 范围：true / false
+# 调优建议：高敏管理接口或 Hx-Api 生产试点建议显式设为 true，并与 storage.sqlite_wal.totp_window_steps 保持一致。
+require_totp = false
+
+# TOTP 校验允许的前后时间步容忍窗口（每步 30 秒，±N 步）。
+# 单位：步数（整数） | 默认值：1（即允许 ±30s 偏移） | 范围：0..=2
+# 约束：当 auth.enabled && auth.require_totp && storage.sqlite_wal.enabled 时，必须与 storage.sqlite_wal.totp_window_steps 完全一致。
+# 调优建议：时钟同步良好（NTP）的机房保持 1；极端严格防重放场景可设为 0。
+totp_window_steps = 1
+
+# ------------------------------------------------------------------------------
+# 4. [logging] 结构化非阻塞日志订阅器配置
+# ------------------------------------------------------------------------------
+[logging]
+# 是否启用内置非阻塞日志配置。
+# 单位：布尔值 | 默认值：true | 范围：true / false
+# 调优建议：常规服务保持 true；仅当宿主进程已自行初始化 tracing 订阅器时设为 false。
+enabled = true
+
+# 日志渲染格式。
+# 单位：枚举字符串 | 默认值："pretty" | 合法值："json" | "pretty" | "compact"
+# 说明："json" 对应结构化 JSON（默认关闭 ANSI）；"pretty" 与 "compact" 对应紧凑文本（默认开启 ANSI）。
+# 调优建议：本地开发用 "pretty" 或 "compact"；生产容器接入 ELK/Loki 强烈推荐 "json"。
+format = "pretty"
+
+# 是否输出 ANSI 终端颜色转义码（可选；省略时按 format 自动推导：json=false，其余=true）。
+# 单位：Option<bool> | 默认值：省略（None） | 范围：true / false
+# 调优建议：写入文件或无 TTY 日志收集器时可显式取消注释设为 false。
+# ansi = false
+
+# 初始全局日志过滤级别（运行期仍可通过 LogLevelHandle 动态调整）。
+# 单位：枚举字符串 | 默认值："info" | 合法值："off" | "error" | "warn" | "info" | "debug" | "trace"
+# 调优建议：生产默认 "info"；排障阶段临时通过环境变量 KASTRON__LOGGING__LEVEL=debug 开启。
+level = "info"
+
+# 异步非阻塞日志写通道的有界队列容量（满时丢弃并递增 dropped_events 计数，绝不阻塞业务线程）。
+# 单位：事件条数（整数） | 默认值：1024 | 范围：1..=1048576
+# 调优建议：高 QPS 服务可适度提升至 4096-16384 以平滑突发日志峰值。
+queue_capacity = 1024
+
+# ------------------------------------------------------------------------------
+# 5. [openapi] OpenAPI 3.1 规范与文档查看器配置
+# ------------------------------------------------------------------------------
+[openapi]
+# 是否启用 OpenAPI 3.1 规范导出与文档路由（生产默认关闭，遵循最小暴露面原则）。
+# 单位：布尔值 | 默认值：false | 范围：true / false
+# 调优建议：仅在内网、预发或显式挂载受保护 AccessPolicy 时开启。
+enabled = false
+
+# OpenAPI 文档标题（openapi.info.title）。
+# 单位：字符串 | 默认值："Kastron API" | 约束：enabled = true 时不可为空白
+title = "Kastron API"
+
+# OpenAPI 文档版本号（openapi.info.version）。
+# 单位：字符串 | 默认值："0.1.0" | 约束：enabled = true 时不可为空白
+version = "0.1.0"
+
+# OpenAPI 文档简短摘要（可选，openapi.info.summary）。
+# 单位：Option<String> | 默认值：省略（None）
+# summary = "Kastron 统一网关 API"
+
+# OpenAPI 文档详细说明（可选，openapi.info.description）。
+# 单位：Option<String> | 默认值：省略（None）
+# description = "Kastron 统一后端服务 API 规范"
+
+# OpenAPI 3.1 服务器地址列表（默认为空；需要声明多个服务器时请替换本行为下方 [[openapi.servers]] 表数组）。
+# 单位：OpenApiServerConfig 数组（每项含必填 url 与可选 description） | 默认值：[]
+servers = []
+
+# 文档 UI 渲染模式（对应 kastron::DocsUiMode）。
+# 单位：枚举字符串 | 默认值："inline_minimal"
+# 合法值："disabled" | "inline_minimal" | "scalar_cdn"（别名 "scalar"） | "swagger_cdn"（别名 "swagger"）
+# 调优建议：离线/零外部依赖推荐 "inline_minimal"；仅暴露 JSON 规范选 "disabled"；CDN 模式必须提供固定版本 HTTPS URL 与 SRI 摘要。
+docs_ui_mode = "inline_minimal"
+
+# OpenAPI JSON 规范暴露路由路径。
+# 单位：静态路由路径 | 默认值："/openapi.json"
+# 约束：以 "/" 开头，仅可打印 ASCII；禁止 "//"、"\"、"?"、"#"、"{"、"}"、点段（"."/".."）、编码穿越（%2e/%2f/%5c/%00）、":param" 与 "*wildcard"
+spec_path = "/openapi.json"
+
+# 交互式文档页面路由路径（docs_ui_mode != "disabled" 时生效）。
+# 单位：静态路由路径 | 默认值："/docs" | 约束：同 spec_path，且不得与 spec_path 相同
+docs_path = "/docs"
+
+# OpenAPI JSON 路由的内部 RouteId。
+# 单位：字符串 | 默认值："kastron.openapi.json" | 约束：enabled = true 时不可为空白
+spec_route_id = "kastron.openapi.json"
+
+# 交互式文档页面路由的内部 RouteId（docs_ui_mode != "disabled" 时生效）。
+# 单位：字符串 | 默认值："kastron.openapi.docs" | 约束：非空白且不得与 spec_route_id 相同
+docs_route_id = "kastron.openapi.docs"
+
+# 是否将 OpenAPI 自身路由（spec_path / docs_path）也收录进生成的 OpenAPI 文档。
+# 单位：布尔值 | 默认值：false | 范围：true / false
+include_self_routes = false
+
+# --- [OpenAPI 完整可替换示例：Scalar CDN + 多 Server] ---
+# 如需启用固定版本 CDN 文档页，请用下方整段替换上方整个 `[openapi]` 节（避免与默认键重复）：
+# >>> EXAMPLE_OPENAPI_CDN_START
+# [openapi]
+# enabled = true
+# title = "Kastron API"
+# version = "1.0.0"
+# summary = "Kastron 生产网关"
+# description = "支持固定版本 Scalar CDN 与 SRI 校验的 OpenAPI 3.1 规范"
+# docs_ui_mode = "scalar_cdn"
+# spec_path = "/openapi.json"
+# docs_path = "/docs"
+# spec_route_id = "kastron.openapi.json"
+# docs_route_id = "kastron.openapi.docs"
+# include_self_routes = false
+# scalar_script_url = "https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.25.0/dist/browser/standalone.js"
+# scalar_integrity = "sha384-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+# # 若切换为 docs_ui_mode = "swagger_cdn"，则改填以下 4 项：
+# # swagger_css_url = "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.17.14/swagger-ui.css"
+# # swagger_css_integrity = "sha384-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+# # swagger_bundle_js_url = "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.17.14/swagger-ui-bundle.js"
+# # swagger_bundle_js_integrity = "sha384-CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+#
+# [[openapi.servers]]
+# url = "https://api.example.com"
+# description = "生产环境入口"
+# <<< EXAMPLE_OPENAPI_CDN_END
+
+# ------------------------------------------------------------------------------
+# 6. [reload] 原子快照热发布排空与模块停机预算
+# ------------------------------------------------------------------------------
+[reload]
+# 是否启用热发布排空配置（默认关闭，普通无状态服务无需开启）。
+# 单位：布尔值 | 默认值：false | 范围：true / false
+enabled = false
+
+# 切换到新快照后，等待旧快照在途请求自然完成的最大排空超时。
+# 单位：HumanDuration | 默认值："10s" | 范围：> 0 且 <= 365d
+# 调优建议：设为典型慢请求的 1.5-2 倍，避免频繁热更时强拆正常长请求。
+snapshot_drain_timeout = "10s"
+
+# 旧代受管模块执行优雅关闭钩子的最大超时。
+# 单位：HumanDuration | 默认值："5s" | 范围：> 0 且 <= 365d
+# 调优建议：需覆盖内存缓冲刷盘（如指标批刷、连接池排空）所需时间。
+module_shutdown_timeout = "5s"
+
+# 排空超时后，发送强制取消信号前的收尾宽限期。
+# 单位：HumanDuration | 默认值："200ms" | 范围：> 0 且 <= 365d
+# 调优建议：保持 100ms-500ms 即可，快速回收泄漏任务并释放旧快照内存。
+force_cancel_grace = "200ms"
+
+# ------------------------------------------------------------------------------
+# 7. [storage.sqlite_wal] 单机 SQLite WAL 窄存储配置
+# ------------------------------------------------------------------------------
+[storage.sqlite_wal]
+# 是否启用单机 SQLite WAL 存储（默认关闭）。
+# 单位：布尔值 | 默认值：false | 范围：true / false
+enabled = false
+
+# SQLite 数据库文件路径（严禁使用 ":memory:"，因为独立只读池需共享同一文件数据库）。
+# 单位：文件路径字符串 | 默认值："data/kastron.db" | 约束：非空且不可为 ":memory:"
+# 调优建议：部署于本地 SSD 卷，避免放在 NFS/SMB 网络文件系统上以防 WAL 文件锁损坏。
+db_path = "data/kastron.db"
+
+# 独立只读连接池大小（全部连接强制 SQLITE_OPEN_READ_ONLY + PRAGMA query_only=ON）。
+# 单位：连接数（整数） | 默认值：4 | 范围：1..=64
+# 调优建议：2C2G 保持 4；4C8G/8C16G 读密集场景可调至 8-16。
+read_pool_size = 4
+
+# SQLite 内核单次锁等待超时（PRAGMA busy_timeout）。
+# 单位：HumanDuration（必须为整毫秒） | 默认值："250ms" | 范围：1ms..=30s
+# 调优建议：保持短超时配合单写者队列，防止长锁等待拖垮线程池。
+busy_timeout = "250ms"
+
+# 单笔写操作从入队到提交的总等待预算；超预算立即回滚并返回 503 + Retry-After。
+# 单位：HumanDuration（必须为整毫秒） | 默认值："150ms" | 范围：1ms..=30s
+# 调优建议：根据业务可接受写延迟设定（通常 100ms-500ms），用于防止突发写入积压放大。
+write_wait_budget = "150ms"
+
+# 单写者通道的有界写请求队列深度。
+# 单位：任务数（整数） | 默认值：128 | 范围：1..=4096
+# 调优建议：2C2G 保持 128；高写并发可调至 256-512，不宜过大以免排队时间突破 write_wait_budget。
+max_write_queue = 128
+
+# SQLite 自动 Checkpoint 触发页数阈值（PRAGMA wal_autocheckpoint）。
+# 单位：页数（整数，每页通常 4KiB） | 默认值：1000（约 4MiB） | 范围：>= 1
+# 调优建议：保持 500-2000，兼顾写放大与读取 WAL 索引开销。
+wal_autocheckpoint_pages = 1000
+
+# 后台巡检触发在线 PASSIVE / TRUNCATE 回收的 WAL 软体积阈值。
+# 单位：HumanBytes | 默认值："16MiB" | 范围：>= 64KiB
+# 调优建议：2C2G 保持 16MiB 控制磁盘与 Page Cache 占用；大写入场景可调至 32MiB-64MiB。
+max_wal_bytes_soft = "16MiB"
+
+# 内存中聚合的指标计数器批量幂等刷盘周期。
+# 单位：HumanDuration（必须为整毫秒） | 默认值："500ms" | 范围：>= 1ms
+# 调优建议：500ms-2s 即可削减单写者写放大，停机时会自动全量落盘。
+metrics_flush_interval = "500ms"
+
+# 存储层执行 TOTP 原子防重放校验时允许的前后时间步数（±N 步，每步 30s）。
+# 单位：步数（整数） | 默认值：1 | 范围：0..=2
+# 约束：当 auth.enabled && auth.require_totp 为 true 时，必须与 auth.totp_window_steps 完全相等。
+totp_window_steps = 1
+
+# API Key 最近使用时间（last_used_at）回写的防抖间隔，避免高频读放大写锁。
+# 单位：HumanDuration（必须为整秒） | 默认值："30s" | 范围：>= 1s
+usage_touch_debounce = "30s"
+
+# 登录/鉴权失败频次统计滑动窗口长度。
+# 单位：HumanDuration（必须为整秒） | 默认值："15m" | 范围：>= 1s
+login_failure_window = "15m"
+
+# 在 login_failure_window 窗口内触发 IP 临时封禁的连续失败次数阈值。
+# 单位：次数（整数） | 默认值：5 | 范围：>= 1
+login_failure_ban_threshold = 5
+
+# 触发防爆破阈值后的对端 IP 封禁持续时长。
+# 单位：HumanDuration（必须为整秒） | 默认值："15m" | 范围：>= 1s
+login_failure_ban_duration = "15m"
+
+# ------------------------------------------------------------------------------
+# 8. [wasm] 无状态 WebAssembly Component 沙箱运行时配置
+# ------------------------------------------------------------------------------
+[wasm]
+# 是否启用进程内无状态 WASM 插件沙箱（默认关闭）。
+# 注意：进程内 WASM 仅适用于组织内已审核可信代码；不受信任多租户代码必须走进程隔离。
+# 单位：布尔值 | 默认值：false | 范围：true / false
+enabled = false
+
+# Wasmtime 实例与线性内存分配策略。
+# 单位：枚举字符串 | 默认值："on_demand" | 合法值："on_demand" | "pooling"
+# 调优建议：低并发/省内存选 "on_demand"；低延迟高并发生产服务选 "pooling" 并合理规划下方槽位。
+allocation_strategy = "on_demand"
+
+# 是否允许 WASM 插件响应携带 Set-Cookie 头（默认 false，防止插件污染宿主域会话 Cookie）。
+# 单位：布尔值 | 默认值：false | 范围：true / false
+allow_response_set_cookie = false
+
+[wasm.pooling]
+# 以下参数在 allocation_strategy = "pooling" 时生效；切为 pooling 时须满足：
+#   total_component_instances / total_stacks / total_memories / total_tables >= wasm.limits.max_concurrent_invocations
+#   max_memory_size >= wasm.limits.max_memory_bytes
+#   table_elements >= wasm.limits.max_table_elements
+
+# 预分配 Component 实例槽位总数（默认值：32 | 范围：1..=1024）
+total_component_instances = 32
+
+# 预分配 Core 实例槽位总数（默认值：64 | 范围：1..=4096）
+total_core_instances = 64
+
+# 预分配线性内存槽位总数（默认值：64 | 范围：1..=4096）
+total_memories = 64
+
+# 预分配函数表槽位总数（默认值：64 | 范围：1..=4096）
+total_tables = 64
+
+# 预分配异步执行栈槽位总数（默认值：32 | 范围：1..=1024）
+total_stacks = 32
+
+# 每个预分配线性内存槽位的最大容量（默认值："16MiB" | 范围：64KiB..=256MiB）
+max_memory_size = "16MiB"
+
+# 每个预分配函数表槽位的最大元素数（默认值：1024 | 范围：1..=65536）
+table_elements = 1024
+
+# 单个 Component 允许占用的最大线性内存数（默认值：4 | 范围：1..=16）
+max_memories_per_component = 4
+
+# 单个 Component 允许占用的最大函数表数（默认值：8 | 范围：1..=64）
+max_tables_per_component = 8
+
+# 单个 Component 允许包含的最大 Core 实例数（默认值：8 | 范围：1..=64）
+max_core_instances_per_component = 8
+
+[wasm.limits]
+# 单个 WASM Component 二进制制品最大允许体积（默认值："4MiB" | 范围：1KiB..=16MiB）
+max_component_bytes = "4MiB"
+
+# 允许同时进行的 Cranelift 编译任务并发数（默认值：2 | 范围：1..=16）
+max_concurrent_compiles = 2
+
+# 编译任务等待队列最大长度（默认值：16 | 范围：0..=256）
+max_compile_wait_queue = 16
+
+# 等待编译队列中所有待编译 WASM 字节总大小上限（默认值："32MiB" | 范围：0B..=512MiB）
+max_compile_queued_bytes = "32MiB"
+
+# 单个 Component 编译最大超时（默认值："10s" | 范围：10ms..=60s）
+compile_timeout = "10s"
+
+# 内存中缓存的已编译 Component 数量上限（默认值：64 | 范围：1..=1024）
+max_cached_components = 64
+
+# 内存中缓存的已编译 Component 字节体积总上限（默认值："64MiB" | 范围：1KiB..=1GiB）
+max_cached_component_bytes = "64MiB"
+
+# 允许同时执行的 WASM 调用最大并发数（默认值：32 | 范围：1..=1024）
+max_concurrent_invocations = 32
+
+# 执行并发满时的有界等待队列深度（默认值：64 | 范围：0..=4096）
+max_wait_queue = 64
+
+# 单次调用 Guest 线性内存硬上限（默认值："16MiB" | 范围：64KiB..=256MiB）
+max_memory_bytes = "16MiB"
+
+# 单次调用 Guest 函数表最大元素数（默认值：1024 | 范围：1..=65536）
+max_table_elements = 1024
+
+# 单次调用最大实例数（默认值：8 | 范围：1..=64）
+max_instances = 8
+
+# 单次调用最大函数表数（默认值：8 | 范围：1..=64）
+max_tables = 8
+
+# 单次调用最大线性内存数（默认值：4 | 范围：1..=16）
+max_memories = 4
+
+# 单次调用宿主侧缓冲/对象分配硬上限（默认值："4MiB" | 范围：1KiB..=64MiB）
+max_host_alloc_bytes = "4MiB"
+
+# 单次调用宿主侧打开的资源句柄数量上限（默认值：16 | 范围：1..=256）
+max_host_handles = 16
+
+# 单次调用允许发起的宿主 I/O 调用次数上限（默认值：8 | 范围：0..=128）
+max_host_io_calls = 8
+
+# 单次调用允许写入的插件日志条数上限（默认值：32 | 范围：0..=512）
+max_log_entries = 32
+
+# 单次调用允许写入的插件日志总字节上限（默认值："8KiB" | 范围：0B..=256KiB）
+max_log_bytes = "8KiB"
+
+# 传入 WASM 插件的最大请求体字节数（默认值："1MiB" | 范围：0B..=16MiB）
+max_request_body_bytes = "1MiB"
+
+# WASM 插件返回的最大响应体字节数（默认值："1MiB" | 范围：0B..=16MiB）
+max_response_body_bytes = "1MiB"
+
+# 请求/响应允许携带的最大 HTTP 头数量（默认值：64 | 范围：0..=256）
+max_headers = 64
+
+# 请求/响应 HTTP 头总字节上限（默认值："16KiB" | 范围：0B..=128KiB）
+max_header_bytes = "16KiB"
+
+# Wasmtime Epoch 中断滴答间隔（默认值："10ms" | 范围：1ms..=1s）
+epoch_tick_interval = "10ms"
+
+# 单次 WASM 调用默认墙钟超时（默认值："5s" | 范围：5ms..=60s）
+default_invocation_timeout = "5s"
+
+# 单次宿主 I/O 调用（KV / 出站 HTTP）默认超时（默认值："1s" | 范围：5ms..=30s）
+host_io_call_timeout = "1s"
+
+[wasm.default_capabilities]
+# 默认最小权限能力集合（默认全拒绝，按需为具体插件精确授权）。
+# 是否允许写入受配额约束的宿主日志（默认值：false）
+allow_log = false
+
+# 是否允许读取当前 Unix 毫秒时间戳（默认值：false，未授权时宿主固定返回 0）
+allow_clock = false
+
+# 允许读取的 KV 键前缀白名单（默认值：[]，空列表表示禁止一切 KV 读取）
+allowed_kv_prefixes = []
+
+# 是否允许发起受控宿主 HTTP 出站调用（默认值：false）
+allow_host_http = false
+
+# 出站 HTTP 目标主机白名单（精确小写匹配，支持 "host" 或 "host:port"；校验阶段拒绝非法端口如 :0 或 :65536、通配符 "*" 与空白）
+allowed_http_hosts = []
+
+# 是否允许连接私有 RFC1918 / 回环 / 链路本地 / CGNAT / ULA 地址（默认值：false 防 SSRF）
+allow_private_ips = false
+
+# 是否允许自动跟随 HTTP 3xx 重定向（默认值：false 防重定向绕过主机白名单）
+allow_redirects = false
+
+# ------------------------------------------------------------------------------
+# 9. [ipc] 进程外受管沙箱插件侧车配置（当前仅 Windows 首发支持）
+# ------------------------------------------------------------------------------
+[ipc]
+# 是否启用进程外受管 IPC 插件侧车（默认关闭）。
+# 单位：布尔值 | 默认值：false | 范围：true / false
+enabled = false
+
+# 已注册的受管插件列表（默认为空；启用时请用下方整段替换本 `[ipc]` 节以声明 `[[ipc.plugins]]`）。
+plugins = []
+
+# --- [IPC 完整可替换示例] ---
+# 如需启用受管侧车插件，请用下方整段替换上方整个 `[ipc]` 节（包含 `plugins = []`，避免键冲突）：
+# 说明：全部 IPC 超时均须 >= 1ms 且 <= 365d；resource_policy.memory_limit_bytes 设为 "0B"（或 0 / "unlimited" / JSON null）
+#      显式表示不限 Job Object 内存（None），并在 TOML 往返时固定写出 "0B" 绝不复活默认 256MiB。
+# >>> EXAMPLE_IPC_START
+# [ipc]
+# enabled = true
+#
+# [[ipc.plugins]]
+# plugin_id = "echo-worker"
+# executable_path = "C:/kastron/plugins/echo-worker.exe"
+# expected_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+# working_dir = "C:/kastron/plugin-work/echo-worker"
+# args = ["--stdio"]
+# privilege_mode = "restricted_current_user"
+# # 若切换为 privilege_mode = "external_low_privilege_sid"，须补充单一低权账号 SID：
+# # allowed_peer_sid = "S-1-5-21-3623811015-3361044348-30300820-1013"
+#
+# [ipc.plugins.protocol_budgets]
+# max_frame_bytes = "1088KiB"
+# max_headers = 64
+# max_header_bytes = "16KiB"
+# max_body_bytes = "1MiB"
+# max_inflight = 32
+# max_queue = 64
+# handshake_timeout = "5s"
+# default_request_timeout = "10s"
+# allowed_request_headers = ["accept", "content-type", "x-request-id"]
+#
+# [ipc.plugins.resource_policy]
+# allowed_env = { LOG_FORMAT = "json" }
+# # 设置 "0B" 表示显式关闭内存硬限（None）；正值须 >= 1MiB，默认 "256MiB"
+# memory_limit_bytes = "256MiB"
+# active_process_limit = 4
+# inherit_stdio = false
+#
+# [ipc.plugins.supervisor]
+# heartbeat_interval = "5s"
+# heartbeat_timeout = "15s"
+# restart_backoff_initial = "200ms"
+# restart_backoff_max = "10s"
+# restart_backoff_multiplier = 2
+# circuit_window = "30s"
+# circuit_failure_threshold = 5
+# circuit_cooldown = "15s"
+# shutdown_grace = "5s"
+# session_token_ttl = "30s"
+# <<< EXAMPLE_IPC_END
+
+# ------------------------------------------------------------------------------
+# 10. [cluster] Master / Worker mTLS 双通道反向隧道集群配置
+# ------------------------------------------------------------------------------
+[cluster]
+# 是否启用集群模式（默认关闭；单机模式保持 false）。
+# 单位：布尔值 | 默认值：false | 范围：true / false
+enabled = false
+
+# 当前节点角色（Worker 严格遵守零入站不变量，仅主动拨号连接 Master）。
+# 单位：枚举字符串 | 默认值："worker" | 合法值："master" | "worker"
+role = "worker"
+
+# mTLS 证书 SPIFFE 信任域标识（硬锁定为 "kastron"，对应 kastron-cluster 的 spiffe://kastron/ 域；enabled = true 时其他值一律拒绝）。
+# 单位：固定字符串 | 默认值："kastron" | 约束：仅允许 "kastron"
+trust_domain = "kastron"
+
+# 节点所属逻辑环境（如 dev / staging / prod）。
+# 约束：当 Worker 同时启用 [deploy] 时，必须与 deploy.capability_ceiling.allowed_env 一致。
+# 单位：集群标识符 | 默认值："dev"
+env = "dev"
+
+# 节点所属分组名称（用于路由调度与发布范围隔离）。
+# 约束：当 Worker 同时启用 [deploy] 时，必须与 deploy.capability_ceiling.allowed_node_group 一致。
+# 单位：集群标识符 | 默认值："default"
+node_group = "default"
+
+# 节点唯一标识（对应 mTLS 客户端/服务端证书身份）。
+# 单位：集群标识符 | 默认值："node-01"
+node_id = "node-01"
+
+[cluster.transport]
+# 说明：全部集群超时均须 >= 1ms 且 <= 365d，且按毫秒精度满足 lease_ttl_ms > heartbeat_interval_ms
+#      与 reconnect_max_backoff_ms >= reconnect_initial_backoff_ms。
+
+# 是否开启 TCP_NODELAY 禁用 Nagle 算法（默认值：true）
+tcp_nodelay = true
+
+# TLS 与集群控制面握手超时（默认值："5s" | 范围：1ms..=365d）
+handshake_timeout = "5s"
+
+# Worker 控制通道心跳发送间隔（默认值："5s" | 范围：1ms..=365d）
+heartbeat_interval = "5s"
+
+# 单次心跳等待确认超时（默认值："3s" | 范围：1ms..=365d）
+heartbeat_timeout = "3s"
+
+# 连续丢失心跳达到该次数后判定断链并触发重连（默认值：3 | 范围：>= 1）
+heartbeat_miss_limit = 3
+
+# Master 侧节点会话租约 TTL（默认值："15s" | 约束：毫秒级严格 > heartbeat_interval 且 <= 365d）
+lease_ttl = "15s"
+
+# Worker 断线重连初始指数退避（默认值："500ms" | 范围：1ms..=365d）
+reconnect_initial_backoff = "500ms"
+
+# Worker 断线重连最大退避（默认值："30s" | 约束：>= reconnect_initial_backoff 且 <= 365d）
+reconnect_max_backoff = "30s"
+
+# 跨隧道业务转发请求默认超时（默认值："10s" | 范围：1ms..=365d）
+request_timeout = "10s"
+
+# 打开单条 Yamux 子流超时（默认值："2s" | 范围：1ms..=365d）
+stream_open_timeout = "2s"
+
+# 通道关闭时的在途子流收尾宽限期（默认值："3s" | 范围：1ms..=365d）
+close_grace = "3s"
+
+[cluster.transport.control_yamux]
+# 控制通道独立 Yamux 多路复用预算（物理隔离，免受业务大包队头阻塞）。
+max_num_streams = 16
+max_connection_receive_window = "4MiB"
+split_send_size = "16KiB"
+open_queue_capacity = 64
+inbound_queue_capacity = 64
+
+[cluster.transport.data_yamux]
+# 业务数据通道独立 Yamux 多路复用预算。
+max_num_streams = 64
+max_connection_receive_window = "16MiB"
+split_send_size = "16KiB"
+open_queue_capacity = 64
+inbound_queue_capacity = 64
+
+[cluster.protocol_limits]
+# 集群二进制帧最大字节数（默认 "1088KiB" = 1MiB + 64KiB | 范围：1KiB..=16MiB）
+max_frame_bytes = "1088KiB"
+
+# 单个跨节点请求/响应允许的最大 HTTP 头数量（默认 64 | 范围：1..=256）
+max_headers = 64
+
+# 单个跨节点请求/响应 HTTP 头总字节上限（默认 "16KiB" | 范围：256B..=128KiB 且 <= max_frame_bytes）
+max_header_bytes = "16KiB"
+
+# 单个跨节点请求/响应体最大字节数（默认 "1MiB" | 范围：0B..=16MiB 且 <= max_frame_bytes）
+max_body_bytes = "1MiB"
+
+# --- [Cluster 独立可替换示例：Master 角色] ---
+# 如需启用 Master 节点，请用下方整段替换上方 `[cluster]` 表头与基本字段（严禁与默认 role 重复定义）：
+# >>> EXAMPLE_CLUSTER_MASTER_START
+# [cluster]
+# enabled = true
+# role = "master"
+# trust_domain = "kastron"
+# env = "prod"
+# node_group = "control-plane"
+# node_id = "master-01"
+# control_bind_addr = "0.0.0.0:7443"
+# data_bind_addr = "0.0.0.0:7444"
+# cert_pem_path = "certs/master.pem"
+# key_pem_path = "certs/master.key"
+# ca_pem_path = "certs/ca.pem"
+# revocation_list_path = "certs/revoked.json"
+# <<< EXAMPLE_CLUSTER_MASTER_END
+#
+# --- [Cluster 独立可替换示例：Worker 角色] ---
+# 如需启用零入站 Worker 节点，请用下方整段替换上方 `[cluster]` 表头与基本字段（严禁设置 control_bind_addr / data_bind_addr）：
+# >>> EXAMPLE_CLUSTER_WORKER_START
+# [cluster]
+# enabled = true
+# role = "worker"
+# trust_domain = "kastron"
+# env = "prod"
+# node_group = "edge-cn"
+# node_id = "worker-01"
+# master_control_addr = "10.0.0.10:7443"
+# master_data_addr = "10.0.0.10:7444"
+# cert_pem_path = "certs/worker.pem"
+# key_pem_path = "certs/worker.key"
+# ca_pem_path = "certs/ca.pem"
+# revocation_list_path = "certs/revoked.json"
+# <<< EXAMPLE_CLUSTER_WORKER_END
+
+# ------------------------------------------------------------------------------
+# 11. [deploy] 签名远程 WASM 发布与崩溃可恢复生命周期配置
+# ------------------------------------------------------------------------------
+[deploy]
+# 是否启用 Worker 侧签名远程 WASM 发布代理（默认关闭；启用前必须配置独立 Ed25519 公钥信任根）。
+# 单位：布尔值 | 默认值：false | 范围：true / false
+enabled = false
+
+# 发布暂存区（staging）与崩溃恢复 WAL 日志（journal）本地持久化目录。
+# 单位：目录路径字符串 | 默认值："data/deploy" | 约束：非空且严禁含 ".."
+state_dir = "data/deploy"
+
+# 经集群业务隧道暴露的受控部署管理端点路径。
+# 显式设为 ""（空串，或 JSON null / 空环境变量）表示禁用隧道触发部署（None），TOML 往返固定写出 "" 绝不复活默认路径。
+# 单位：Option<String> | 默认值："/__kastron_deploy/apply" | 约束：安全路径且不可为 "/"
+admin_path = "/__kastron_deploy/apply"
+
+# 部署管理端点允许接收的最大 JSON 载荷字节数（防超大请求体放大内存）。
+# 单位：HumanBytes | 默认值："16MiB" | 范围：>= 1KiB
+max_deploy_body_bytes = "16MiB"
+
+# 业务路径前缀到 DeploymentScope 的映射表（默认为空；启用时可替换为下方示例中的 [[deploy.routes]] 表数组）。
+# 单位：DeployRouteMapping 数组（每项含 prefix / env / node_group / module_id） | 默认值：[]
+routes = []
+
+# 激活新版本前执行健康探活的最大超时（受 30s 硬上限及模块自身 invocation_timeout 钳制）。
+# 单位：HumanDuration | 默认值："5s" | 范围：1ms..=30s
+probe_timeout = "5s"
+
+# 单节点允许同时处于在线 Running 态的最大部署作用域（独立运行时）数量。
+# 单位：作用域数（整数） | 默认值：64 | 范围：1..=512
+max_active_scopes = 64
+
+# 同时允许在途持锁的作用域串行锁数量上限。
+# 单位：锁数（整数） | 默认值：128 | 范围：1..=2048
+max_scope_locks = 128
+
+# 每个部署作用域保留的近期已提交历史回执条数。
+# 单位：条数（整数） | 默认值：64 | 范围：>= 1
+max_committed_history = 64
+
+[deploy.trust_root]
+# 本地独立发布信任根：制品发布者（artifact_publisher）与部署授权者（deployment_authorizer）必须角色分离。
+# 注意：下方公钥列表默认空；启用 [deploy] 时请参考文末独立可替换块替换整段 [deploy] / [deploy.trust_root]。
+
+# 制品清单（SignedArtifactManifest）多签门槛阈值（默认值：1 | 范围：1..=min(len(pubkeys), 32)）
+artifact_publisher_threshold = 1
+
+# 制品发布者 Ed25519 公钥列表（64 位小写 hex 规范非弱公钥，默认空）
+artifact_publisher_pubkeys_hex = []
+
+# 部署授权（SignedDeploymentAuthorization）多签门槛阈值（默认值：1 | 范围：1..=min(len(pubkeys), 32)）
+deployment_authorizer_threshold = 1
+
+# 部署授权者 Ed25519 公钥列表（64 位小写 hex，严禁与制品发布者复用同一把密钥，默认空）
+deployment_authorizer_pubkeys_hex = []
+
+# 已吊销的密钥 ID 列表（KeyId = SHA-256(verifying_key) 64 位小写 hex；吊销后两角色仍须满足法定门槛）
+revoked_key_ids = []
+
+# 允许的最大时钟超前偏移（必须为整秒 | 默认值："60s" | 范围：>= 0s）
+max_clock_skew = "60s"
+
+# 制品清单允许的最长有效期跨度（必须为整秒 | 默认值："90d" | 范围：>= 1s）
+max_artifact_ttl = "90d"
+
+# 部署授权允许的最长有效期跨度（必须为整秒 | 默认值："24h" | 范围：>= 1s）
+max_auth_ttl = "24h"
+
+[deploy.capability_ceiling]
+# Worker 本地不可变能力与资源硬上限：任何远端签名部署请求均不可突破以下天花板。
+
+# 允许接收部署的环境标识（集群 Worker 模式下强制等于 cluster.env | 默认值："dev"）
+allowed_env = "dev"
+
+# 允许接收部署的节点分组标识（集群 Worker 模式下强制等于 cluster.node_group | 默认值："default"）
+allowed_node_group = "default"
+
+# 能力天花板：是否允许远端部署模块申请宿主日志权限（默认值：false）
+allow_log = false
+
+# 能力天花板：是否允许远端部署模块申请宿主时钟权限（默认值：false）
+allow_clock = false
+
+# 能力天花板：允许远端模块申请的 KV 前缀集合上界（默认值：[]）
+allowed_kv_prefixes = []
+
+# 能力天花板：允许远端模块申请的出站 HTTP 目标主机集合上界（默认值：[]）
+allowed_http_hosts = []
+
+# 能力天花板：是否允许远端模块访问私有/回环网段（默认值：false 防 SSRF）
+allow_private_ips = false
+
+# 能力天花板：是否允许远端模块自动跟随重定向（安全硬红线：当前强制禁止设为 true）
+allow_redirects = false
+
+# 远端模块单实例线性内存上限天花板（默认值："16MiB" | 范围：64KiB..=256MiB）
+max_memory_bytes = "16MiB"
+
+# 远端模块单次调用超时上限天花板（必须为 1ms 整数倍 | 默认值："5s" | 范围：5ms..=60s）
+max_invocation_timeout = "5s"
+
+# 远端模块单次调用宿主 I/O 次数上限天花板（默认值：8 | 范围：0..=128）
+max_host_io_calls = 8
+
+# 远端模块单次调用宿主侧内存分配上限天花板（默认值："4MiB" | 范围：1KiB..=64MiB）
+max_host_alloc_bytes = "4MiB"
+
+# 远端模块单次调用日志条数上限天花板（默认值：32 | 范围：0..=512）
+max_log_entries = 32
+
+# 远端模块单次调用日志总字节上限天花板（默认值："8KiB" | 范围：0B..=256KiB）
+max_log_bytes = "8KiB"
+
+# 单个远端发布 WASM 制品最大字节数天花板（默认值："4MiB" | 范围：1KiB..=16MiB）
+max_artifact_bytes = "4MiB"
+
+# 本地发布暂存区（staging）磁盘总占用上限天花板（默认值："16MiB" | 范围：max_artifact_bytes..=256MiB）
+max_staging_bytes = "16MiB"
+
+# 本地暂存区允许保留的历史制品最大份数（默认值：8 | 范围：1..=256）
+max_retained_artifacts = 8
+
+# --- [Deploy 完整可替换示例：独立信任根 + 路由映射 + 能力天花板] ---
+# 如需启用远程签名部署，请用下方整段替换上方整个 `[deploy]` 至 `[deploy.capability_ceiling]` 区域
+# （公钥仅为 RFC 8032 测试向量，生产请务必替换为独立离线 HSM/KMS 生成的真实公钥）：
+# >>> EXAMPLE_DEPLOY_START
+# [deploy]
+# enabled = true
+# state_dir = "data/deploy"
+# admin_path = "/__kastron_deploy/apply"
+# max_deploy_body_bytes = "16MiB"
+# probe_timeout = "5s"
+# max_active_scopes = 32
+# max_scope_locks = 64
+# max_committed_history = 64
+#
+# [[deploy.routes]]
+# prefix = "/plugins/echo"
+# env = "prod"
+# node_group = "edge-cn"
+# module_id = "echo-mod"
+#
+# [deploy.trust_root]
+# artifact_publisher_threshold = 1
+# artifact_publisher_pubkeys_hex = ["d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"]
+# deployment_authorizer_threshold = 1
+# deployment_authorizer_pubkeys_hex = ["3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"]
+# revoked_key_ids = []
+# max_clock_skew = "60s"
+# max_artifact_ttl = "90d"
+# max_auth_ttl = "24h"
+#
+# [deploy.capability_ceiling]
+# allowed_env = "prod"
+# allowed_node_group = "edge-cn"
+# allow_log = true
+# allow_clock = false
+# allowed_kv_prefixes = ["tenant/"]
+# allowed_http_hosts = ["api.example.com"]
+# allow_private_ips = false
+# allow_redirects = false
+# max_memory_bytes = "16MiB"
+# max_invocation_timeout = "5s"
+# max_host_io_calls = 8
+# max_host_alloc_bytes = "4MiB"
+# max_log_entries = 32
+# max_log_bytes = "8KiB"
+# max_artifact_bytes = "4MiB"
+# max_staging_bytes = "16MiB"
+# max_retained_artifacts = 8
+# <<< EXAMPLE_DEPLOY_END

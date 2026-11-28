@@ -1,0 +1,11 @@
+[package]
+name = "minimal-consumer"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[workspace]
+
+[dependencies]
+kastron = { path = "../..", default-features = false }

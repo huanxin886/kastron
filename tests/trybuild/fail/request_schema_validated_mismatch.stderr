@@ -1,0 +1,17 @@
+error: `request_schema_validated = InputA` requires a `ValidatedJson<InputA>` handler parameter, but found `ValidJson<...>` which skips `KastronValidate`; switch to `ValidatedJson<InputA>` or use `request_schema = InputA`
+  --> tests/trybuild/fail/request_schema_validated_mismatch.rs:18:48
+   |
+18 | async fn mispaired_valid_json(ValidJson(body): ValidJson<InputA>) -> ApiOk<String> {
+   |                                                ^^^^^^^^^^^^^^^^^
+
+error: `request_schema_validated = InputA` requires a `ValidatedJson<InputA>` parameter in the handler signature
+  --> tests/trybuild/fail/request_schema_validated_mismatch.rs:22:90
+   |
+22 | #[kastron::post("/missing-validated-json", access = "public", request_schema_validated = InputA)]
+   |                                                                                          ^^^^^^
+
+error: `request_schema_validated = InputA` does not match handler extractor `ValidatedJson<InputB>`; declared schema type and `ValidatedJson<T>` must match
+  --> tests/trybuild/fail/request_schema_validated_mismatch.rs:28:62
+   |
+28 | async fn wrong_inner_type(ValidatedJson(body): ValidatedJson<InputB>) -> ApiOk<String> {
+   |                                                              ^^^^^^

@@ -1,0 +1,282 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  hygiene:
+    name: Hygiene (fmt, UTF-8 BOM, docs links)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable with rustfmt
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check UTF-8 without BOM
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import sys
+
+          root = pathlib.Path(".")
+          patterns = ("*.rs", "*.toml", "*.md", "*.yml", "*.yaml")
+          bom_files = []
+
+          for pattern in patterns:
+              for path in root.rglob(pattern):
+                  if ".git" in path.parts or "target" in path.parts:
+                      continue
+                  if path.is_file() and path.read_bytes().startswith(b"\xef\xbb\xbf"):
+                      bom_files.append(path.as_posix())
+
+          if bom_files:
+              print("Found UTF-8 BOM in the following files:", file=sys.stderr)
+              for item in sorted(bom_files):
+                  print(f"  - {item}", file=sys.stderr)
+              sys.exit(1)
+
+          print("BOM check passed: no UTF-8 BOM found.")
+          PY
+
+      - name: Check Markdown relative links
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import sys
+          import urllib.parse
+
+          root = pathlib.Path(".")
+          md_files = sorted(set(root.glob("README*.md")) | set(root.glob("docs/**/*.md")))
+          fenced_code_re = re.compile(r"```[\s\S]*?```|~~~[\s\S]*?~~~")
+          inline_code_re = re.compile(r"`[^`\n]+`")
+          link_re = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+
+          broken = []
+          for md_file in md_files:
+              text = md_file.read_text(encoding="utf-8")
+              cleaned = fenced_code_re.sub("", text)
+              cleaned = inline_code_re.sub("", cleaned)
+              for match in link_re.finditer(cleaned):
+                  raw = match.group(1).strip()
+                  if not raw:
+                      continue
+                  target = raw.split()[0].strip("<>")
+                  if target.startswith(("#", "http://", "https://", "mailto:", "tel:")):
+                      continue
+                  rel_path = target.split("#", 1)[0].split("?", 1)[0]
+                  if not rel_path:
+                      continue
+                  decoded = urllib.parse.unquote(rel_path)
+                  resolved = (md_file.parent / decoded).resolve()
+                  if not resolved.exists():
+                      broken.append((md_file.as_posix(), target))
+
+          if broken:
+              print("Found broken relative Markdown links:", file=sys.stderr)
+              for src, dst in broken:
+                  print(f"  - {src} -> {dst}", file=sys.stderr)
+              sys.exit(1)
+
+          print(f"Markdown link check passed across {len(md_files)} files.")
+          PY
+
+  test-windows:
+    name: Test Windows (${{ matrix.toolchain }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain:
+          - stable
+          - "1.85.0"
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust ${{ matrix.toolchain }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-win-${{ matrix.toolchain }}
+
+      - name: Run Clippy (full workspace)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Run tests (full workspace)
+        run: cargo test --workspace --all-features
+
+      - name: Check external minimal consumer and forbidden dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo check --manifest-path verify/minimal-consumer/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $tree = cargo tree --manifest-path verify/minimal-consumer/Cargo.toml --edges normal --prefix none
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $forbidden = @('wasmtime', 'rusqlite', 'rustls', 'ed25519')
+          $violations = @()
+          foreach ($line in $tree) {
+            foreach ($dep in $forbidden) {
+              if ($line -match "(?i)\b$([regex]::Escape($dep))") {
+                $violations += "$dep => $line"
+              }
+            }
+          }
+          if ($violations.Count -gt 0) {
+            Write-Error ("Forbidden dependencies leaked into minimal-consumer:`n" + ($violations -join "`n"))
+            exit 1
+          }
+          Write-Host "Minimal consumer dependency audit passed."
+
+      - name: Test external renamed consumer
+        run: cargo test --manifest-path verify/renamed-consumer/Cargo.toml
+
+  test-linux:
+    name: Test Linux (${{ matrix.toolchain }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain:
+          - stable
+          - "1.85.0"
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust ${{ matrix.toolchain }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-linux-${{ matrix.toolchain }}
+
+      - name: Run Clippy (cross-platform crates)
+        run: >-
+          cargo clippy
+          -p kastron
+          -p kastron-macros
+          -p kastron-cluster
+          -p kastron-pilot-hx
+          -p kastron-plugin-wasm
+          -p kastron-deploy
+          --all-targets --all-features -- -D warnings
+
+      - name: Run tests (cross-platform crates)
+        run: >-
+          cargo test
+          -p kastron
+          -p kastron-macros
+          -p kastron-cluster
+          -p kastron-pilot-hx
+          -p kastron-plugin-wasm
+          -p kastron-deploy
+          --all-features
+
+      - name: Check external minimal consumer and forbidden dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo check --manifest-path verify/minimal-consumer/Cargo.toml
+          TREE_OUT="$(cargo tree --manifest-path verify/minimal-consumer/Cargo.toml --edges normal --prefix none)"
+          if echo "${TREE_OUT}" | grep -Eiq '\b(wasmtime|rusqlite|rustls|ed25519)'; then
+            echo "Forbidden dependencies leaked into minimal-consumer:" >&2
+            echo "${TREE_OUT}" | grep -Ei '\b(wasmtime|rusqlite|rustls|ed25519)' >&2
+            exit 1
+          fi
+          echo "Minimal consumer dependency audit passed."
+
+      - name: Test external renamed consumer
+        run: cargo test --manifest-path verify/renamed-consumer/Cargo.toml
+
+  build-release:
+    name: Release Build (${{ matrix.platform }})
+    needs:
+      - hygiene
+      - test-windows
+      - test-linux
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows
+          - os: ubuntu-latest
+            platform: linux
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-release-${{ matrix.platform }}
+
+      - name: Build Windows workspace and sidecar example (release)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --workspace --all-features --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build -p kastron-plugin-ipc --example echo_sidecar --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Linux cross-platform crates (release)
+        if: matrix.platform == 'linux'
+        run: >-
+          cargo build
+          -p kastron
+          -p kastron-macros
+          -p kastron-cluster
+          -p kastron-pilot-hx
+          -p kastron-plugin-wasm
+          -p kastron-deploy
+          --all-features --release

@@ -1,0 +1,464 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag matching Cargo.toml version (e.g. v0.1.0); optional when dry_run is true"
+        required: false
+        type: string
+        default: ""
+      dry_run:
+        description: "Run validation and bundle builds without publishing a GitHub Release"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  validate-tag:
+    name: Validate Tag & Version Consistency
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      is_prerelease: ${{ steps.resolve.outputs.is_prerelease }}
+      dry_run: ${{ steps.resolve.outputs.dry_run }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable with rustfmt
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Validate tag matches all workspace Cargo.toml versions
+        id: resolve
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+          import sys
+          import tomllib
+
+          event_name = os.environ["EVENT_NAME"]
+          ref_name = os.environ["REF_NAME"]
+          input_tag = os.environ.get("INPUT_TAG", "").strip()
+          dry_run = "false" if event_name == "push" else (
+              "true" if os.environ.get("INPUT_DRY_RUN", "true").lower() == "true" else "false"
+          )
+
+          root_manifest = pathlib.Path("Cargo.toml")
+          root_data = tomllib.loads(root_manifest.read_text(encoding="utf-8"))
+          root_version = root_data["package"]["version"]
+
+          if event_name == "push":
+              tag = ref_name
+          else:
+              if input_tag:
+                  tag = input_tag
+              elif dry_run == "true":
+                  tag = f"v{root_version}"
+              else:
+                  print("workflow_dispatch with dry_run=false requires an explicit 'tag' input.", file=sys.stderr)
+                  sys.exit(1)
+
+          if not re.fullmatch(r"v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", tag):
+              print(f"Invalid release tag format: {tag!r} (expected vX.Y.Z or vX.Y.Z-prerelease)", file=sys.stderr)
+              sys.exit(1)
+
+          expected_version = tag[1:]
+          manifests = [root_manifest] + sorted(pathlib.Path("crates").glob("*/Cargo.toml"))
+          mismatches = []
+
+          for manifest in manifests:
+              data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+              pkg_version = data.get("package", {}).get("version")
+              if pkg_version != expected_version:
+                  mismatches.append((manifest.as_posix(), pkg_version))
+
+          if mismatches:
+              print(
+                  f"Version mismatch for tag {tag} (expected {expected_version}):",
+                  file=sys.stderr,
+              )
+              for path_str, ver in mismatches:
+                  print(f"  - {path_str}: {ver!r}", file=sys.stderr)
+              sys.exit(1)
+
+          is_prerelease = "true" if "-" in expected_version else "false"
+          print(
+              f"Validated {len(manifests)} manifests against tag {tag} "
+              f"(version={expected_version}, prerelease={is_prerelease}, dry_run={dry_run})."
+          )
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"tag={tag}\n")
+              fh.write(f"version={expected_version}\n")
+              fh.write(f"is_prerelease={is_prerelease}\n")
+              fh.write(f"dry_run={dry_run}\n")
+          PY
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+  verify-windows:
+    name: Verify Windows (${{ matrix.toolchain }})
+    needs: validate-tag
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain:
+          - stable
+          - "1.85.0"
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust ${{ matrix.toolchain }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-verify-win-${{ matrix.toolchain }}
+
+      - name: Run Clippy (full workspace)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Run tests (full workspace)
+        run: cargo test --workspace --all-features
+
+      - name: Check external minimal consumer and forbidden dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo check --manifest-path verify/minimal-consumer/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $tree = cargo tree --manifest-path verify/minimal-consumer/Cargo.toml --edges normal --prefix none
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $forbidden = @('wasmtime', 'rusqlite', 'rustls', 'ed25519')
+          $violations = @()
+          foreach ($line in $tree) {
+            foreach ($dep in $forbidden) {
+              if ($line -match "(?i)\b$([regex]::Escape($dep))") {
+                $violations += "$dep => $line"
+              }
+            }
+          }
+          if ($violations.Count -gt 0) {
+            Write-Error ("Forbidden dependencies leaked into minimal-consumer:`n" + ($violations -join "`n"))
+            exit 1
+          }
+
+      - name: Test external renamed consumer
+        run: cargo test --manifest-path verify/renamed-consumer/Cargo.toml
+
+  verify-linux:
+    name: Verify Linux (${{ matrix.toolchain }})
+    needs: validate-tag
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain:
+          - stable
+          - "1.85.0"
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust ${{ matrix.toolchain }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-verify-linux-${{ matrix.toolchain }}
+
+      - name: Run Clippy (cross-platform crates)
+        run: >-
+          cargo clippy
+          -p kastron
+          -p kastron-macros
+          -p kastron-cluster
+          -p kastron-pilot-hx
+          -p kastron-plugin-wasm
+          -p kastron-deploy
+          --all-targets --all-features -- -D warnings
+
+      - name: Run tests (cross-platform crates)
+        run: >-
+          cargo test
+          -p kastron
+          -p kastron-macros
+          -p kastron-cluster
+          -p kastron-pilot-hx
+          -p kastron-plugin-wasm
+          -p kastron-deploy
+          --all-features
+
+  build-bundle:
+    name: Build Release Bundle (${{ matrix.target }})
+    needs:
+      - validate-tag
+      - verify-windows
+      - verify-linux
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+    env:
+      CARGO_INCREMENTAL: "0"
+      RELEASE_TAG: ${{ needs.validate-tag.outputs.tag }}
+      TARGET_TRIPLE: ${{ matrix.target }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-bundle-${{ matrix.target }}
+
+      - name: Build Windows release artifacts
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --workspace --all-features --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build -p kastron-plugin-ipc --example echo_sidecar --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Linux release artifacts
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: >-
+          cargo build
+          -p kastron
+          -p kastron-macros
+          -p kastron-cluster
+          -p kastron-pilot-hx
+          -p kastron-plugin-wasm
+          -p kastron-deploy
+          --all-features --release
+
+      - name: Package Windows release archive and SHA-256
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bundleName = "kastron-$($env:RELEASE_TAG)-$($env:TARGET_TRIPLE)"
+          $stageDir = Join-Path "dist" $bundleName
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "config") | Out-Null
+
+          foreach ($file in @("README.md", "README.zh-CN.md", "LICENSE-MIT", "LICENSE-APACHE")) {
+            Copy-Item -Path $file -Destination $stageDir
+          }
+          Copy-Item -Path "config/kastron.example.*.toml" -Destination (Join-Path $stageDir "config")
+          Copy-Item -Path "docs" -Destination (Join-Path $stageDir "docs") -Recurse
+
+          $sidecarCandidates = @(
+            "target/release/echo_sidecar.exe",
+            "target/release/examples/echo_sidecar.exe"
+          )
+          foreach ($candidate in $sidecarCandidates) {
+            if (Test-Path $candidate) {
+              $binDir = Join-Path $stageDir "bin"
+              New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+              Copy-Item -Path $candidate -Destination (Join-Path $binDir "echo_sidecar.exe")
+              break
+            }
+          }
+
+          $archiveName = "$bundleName.zip"
+          $archivePath = Join-Path "dist" $archiveName
+          Compress-Archive -Path $stageDir -DestinationPath $archivePath -Force
+
+          $hash = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $shaLine = "$hash  $archiveName`n"
+          $shaPath = Join-Path "dist" "$archiveName.sha256"
+          [System.IO.File]::WriteAllText($shaPath, $shaLine, (New-Object System.Text.UTF8Encoding($false)))
+          Get-Content $shaPath
+
+      - name: Package Linux release archive and SHA-256
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUNDLE_NAME="kastron-${RELEASE_TAG}-${TARGET_TRIPLE}"
+          STAGE_DIR="dist/${BUNDLE_NAME}"
+          mkdir -p "${STAGE_DIR}/config"
+
+          cp README.md README.zh-CN.md LICENSE-MIT LICENSE-APACHE "${STAGE_DIR}/"
+          cp config/kastron.example.*.toml "${STAGE_DIR}/config/"
+          cp -r docs "${STAGE_DIR}/docs"
+
+          ARCHIVE_NAME="${BUNDLE_NAME}.tar.gz"
+          tar -C dist -czf "dist/${ARCHIVE_NAME}" "${BUNDLE_NAME}"
+          (cd dist && sha256sum "${ARCHIVE_NAME}" > "${ARCHIVE_NAME}.sha256")
+          cat "dist/${ARCHIVE_NAME}.sha256"
+
+      - name: Upload bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bundle-${{ matrix.target }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+
+  github-release:
+    name: Publish GitHub Release
+    needs:
+      - validate-tag
+      - build-bundle
+    if: ${{ needs.validate-tag.outputs.dry_run != 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ needs.validate-tag.outputs.tag }}
+      IS_PRERELEASE: ${{ needs.validate-tag.outputs.is_prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all release bundles
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate and verify SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          cat ./*.sha256 | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          ASSETS=(release-assets/*.zip release-assets/*.tar.gz release-assets/SHA256SUMS.txt)
+          if [ "${#ASSETS[@]}" -eq 0 ]; then
+            echo "No release assets found." >&2
+            exit 1
+          fi
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            echo "Release ${RELEASE_TAG} already exists; uploading assets with --clobber."
+            gh release upload "${RELEASE_TAG}" "${ASSETS[@]}" --clobber
+          else
+            EXTRA_ARGS=()
+            if [ "${IS_PRERELEASE}" = "true" ]; then
+              EXTRA_ARGS+=(--prerelease)
+            fi
+            gh release create "${RELEASE_TAG}" "${ASSETS[@]}" \
+              --title "Kastron ${RELEASE_TAG}" \
+              --generate-notes \
+              "${EXTRA_ARGS[@]}"
+          fi
+
+  crates-io-publish:
+    name: Publish to crates.io (opt-in)
+    needs:
+      - validate-tag
+      - github-release
+    if: ${{ github.event_name == 'push' && !contains(github.ref_name, '-') && vars.ENABLE_CRATES_IO_PUBLISH == 'true' }}
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-crates-io-publish
+
+      # Pre-wired topological publish workflow.
+      # Disabled by default until CARGO_REGISTRY_TOKEN secret is configured and
+      # repository variable ENABLE_CRATES_IO_PUBLISH is explicitly set to 'true'.
+      - name: Publish workspace crates in topological order
+        shell: pwsh
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          RELEASE_VERSION: ${{ needs.validate-tag.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:CARGO_REGISTRY_TOKEN)) {
+            Write-Error "CARGO_REGISTRY_TOKEN secret is not configured."
+            exit 1
+          }
+
+          $crates = @(
+            "kastron-macros",
+            "kastron",
+            "kastron-plugin-ipc",
+            "kastron-plugin-wasm",
+            "kastron-cluster",
+            "kastron-pilot-hx",
+            "kastron-deploy",
+            "kastron-config"
+          )
+
+          foreach ($crate in $crates) {
+            Write-Host "Publishing $crate@$($env:RELEASE_VERSION)..."
+            cargo publish -p $crate --locked
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "Failed to publish $crate."
+              exit $LASTEXITCODE
+            }
+            if ($crate -ne $crates[-1]) {
+              Write-Host "Waiting 30s for crates.io index propagation..."
+              Start-Sleep -Seconds 30
+            }
+          }

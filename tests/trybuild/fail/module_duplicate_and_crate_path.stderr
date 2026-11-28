@@ -1,0 +1,29 @@
+error: duplicate `name` attribute argument
+ --> tests/trybuild/fail/module_duplicate_and_crate_path.rs:1:35
+  |
+1 | #[kastron::module(name = "dup_a", name = "dup_b")]
+  |                                   ^^^^
+
+error: duplicate `prefix` attribute argument
+ --> tests/trybuild/fail/module_duplicate_and_crate_path.rs:4:35
+  |
+4 | #[kastron::module(prefix = "/v1", prefix = "/v2")]
+  |                                   ^^^^^^
+
+error: duplicate `crate` attribute argument
+ --> tests/trybuild/fail/module_duplicate_and_crate_path.rs:7:40
+  |
+7 | #[kastron::module(crate = "::kastron", crate = "kastron")]
+  |                                        ^^^^^
+
+error: `crate` path must not be empty, e.g. `crate = "::kastron"`
+  --> tests/trybuild/fail/module_duplicate_and_crate_path.rs:10:27
+   |
+10 | #[kastron::module(crate = "")]
+   |                           ^^
+
+error: invalid `crate` path `not a::path`: unexpected token
+  --> tests/trybuild/fail/module_duplicate_and_crate_path.rs:13:27
+   |
+13 | #[kastron::module(crate = "not a::path")]
+   |                           ^^^^^^^^^^^^^

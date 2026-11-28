@@ -1,0 +1,51 @@
+[package]
+name = "kastron-cluster"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/huanxin886/kastron"
+homepage = "https://github.com/huanxin886/kastron"
+documentation = "https://docs.rs/kastron-cluster"
+description = "Managed Master/Worker reverse-tunnel cluster identity, protocol, and non-blocking Yamux transport for Kastron"
+keywords = ["cluster", "mtls", "yamux", "tunnel", "spiffe"]
+categories = ["network-programming", "asynchronous", "web-programming::http-server"]
+
+[features]
+default = []
+reload = ["kastron/reload"]
+full = ["reload"]
+
+[dependencies]
+bytes = "1"
+futures-io = "0.3"
+http = "1"
+kastron = { version = "0.1.0", path = "../..", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = { version = "0.10", default-features = false, features = ["std"] }
+subtle = "2"
+tokio = { version = "1", default-features = false, features = [
+    "io-util",
+    "macros",
+    "net",
+    "rt",
+    "sync",
+    "time",
+] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+x509-parser = "0.16"
+yamux = "0.14"
+
+[dev-dependencies]
+rcgen = "0.13"
+
+[lints.rust]
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+incompatible_msrv = "deny"

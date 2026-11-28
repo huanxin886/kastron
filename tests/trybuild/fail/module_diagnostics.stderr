@@ -1,0 +1,35 @@
+error: module `name` must not be empty
+ --> tests/trybuild/fail/module_diagnostics.rs:1:26
+  |
+1 | #[kastron::module(name = "")]
+  |                          ^^
+
+error: unknown `#[kastron::module]` argument `unknown_opt`; supported arguments: `name`, `prefix`, `provides`, `requires`, `routes`, `on_init`, `on_shutdown`, `crate`
+ --> tests/trybuild/fail/module_diagnostics.rs:4:19
+  |
+4 | #[kastron::module(unknown_opt = "bad")]
+  |                   ^^^^^^^^^^^
+
+error: module `prefix` must start with `/` and contain no whitespace, e.g. `prefix = "/v1"`
+ --> tests/trybuild/fail/module_diagnostics.rs:7:28
+  |
+7 | #[kastron::module(prefix = "missing_leading_slash")]
+  |                            ^^^^^^^^^^^^^^^^^^^^^^^
+
+error: service key name in `provides` must not be empty
+  --> tests/trybuild/fail/module_diagnostics.rs:10:31
+   |
+10 | #[kastron::module(provides = [""])]
+   |                               ^^
+
+error: `#[kastron::module]` can only be applied to a struct
+  --> tests/trybuild/fail/module_diagnostics.rs:14:1
+   |
+14 | enum NotAStructEnum {
+   | ^^^^
+
+error: `#[kastron::module]` can only be applied to a struct
+  --> tests/trybuild/fail/module_diagnostics.rs:19:1
+   |
+19 | fn not_a_struct_fn() {}
+   | ^^

@@ -1,0 +1,17 @@
+error: #[kastron::schema] requires a struct with named fields (tuple and unit structs are not supported)
+ --> tests/trybuild/fail/invalid_schema_and_access.rs:2:1
+  |
+2 | struct TupleNotSupported(String, u32);
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: invalid `access` policy: expected `"public"` or a non-empty auth scheme identifier without whitespace
+ --> tests/trybuild/fail/invalid_schema_and_access.rs:4:43
+  |
+4 | #[kastron::post("/empty-scheme", access = "")]
+  |                                           ^^
+
+error: ambiguous `access` policy: use exact lowercase `access = "public"` for public routes
+ --> tests/trybuild/fail/invalid_schema_and_access.rs:9:40
+  |
+9 | #[kastron::get("/wrong-case", access = "Public")]
+  |                                        ^^^^^^^^

@@ -1,0 +1,27 @@
+[package]
+name = "kastron-macros"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/huanxin886/kastron"
+homepage = "https://github.com/huanxin886/kastron"
+documentation = "https://docs.rs/kastron-macros"
+description = "Procedural macros for the Kastron HTTP API framework"
+keywords = ["proc-macro", "http", "web", "openapi", "validation"]
+categories = ["development-tools::procedural-macro-helpers", "web-programming::http-server"]
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "3", features = ["full"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+incompatible_msrv = "deny"

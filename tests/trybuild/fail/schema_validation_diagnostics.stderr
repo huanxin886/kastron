@@ -1,0 +1,41 @@
+error: duplicate `length(...)` validation rule on the same field
+ --> tests/trybuild/fail/schema_validation_diagnostics.rs:3:33
+  |
+3 |     #[validate(length(min = 1), length(max = 8))]
+  |                                 ^^^^^^
+
+error: duplicate `range(...)` validation rule on the same field
+ --> tests/trybuild/fail/schema_validation_diagnostics.rs:9:32
+  |
+9 |     #[validate(range(min = 1), range(max = 10))]
+  |                                ^^^^^
+
+error: `range` min (9007199254740993) must not exceed max (9007199254740992)
+  --> tests/trybuild/fail/schema_validation_diagnostics.rs:15:16
+   |
+15 |     #[validate(range(min = 9_007_199_254_740_993, max = 9_007_199_254_740_992))]
+   |                ^^^^^
+
+error: `range` bound must be a finite number; `NaN` and `Infinity` are not allowed
+  --> tests/trybuild/fail/schema_validation_diagnostics.rs:21:28
+   |
+21 |     #[validate(range(min = f64::NAN, max = 10.0))]
+   |                            ^^^^^^^^
+
+error: `#[validate(skip)]` cannot be combined with other validation rules on the same field
+  --> tests/trybuild/fail/schema_validation_diagnostics.rs:27:16
+   |
+27 |     #[validate(skip, non_empty)]
+   |                ^^^^
+
+error: unsupported `#[serde(rename_all)]` container attribute on `#[kastron::schema]`; implement `KastronSchema` and `KastronValidate` manually so OpenAPI schema and runtime validation stay consistent
+  --> tests/trybuild/fail/schema_validation_diagnostics.rs:32:9
+   |
+32 | #[serde(rename_all = "camelCase")]
+   |         ^^^^^^^^^^
+
+error: unsupported `#[serde(flatten)]` field attribute on `#[kastron::schema]`; implement `KastronSchema` and `KastronValidate` manually so OpenAPI schema and runtime validation stay consistent
+  --> tests/trybuild/fail/schema_validation_diagnostics.rs:39:13
+   |
+39 |     #[serde(flatten)]
+   |             ^^^^^^^

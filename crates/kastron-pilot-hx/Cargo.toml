@@ -1,0 +1,39 @@
+[package]
+name = "kastron-pilot-hx"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/huanxin886/kastron"
+homepage = "https://github.com/huanxin886/kastron"
+documentation = "https://docs.rs/kastron-pilot-hx"
+description = "Kastron single-node SQLite WAL narrow storage and dual-factor API Key + TOTP auth pilot for Hx-Api"
+keywords = ["sqlite", "totp", "auth", "api-key", "http"]
+categories = ["database", "authentication", "web-programming::http-server"]
+
+[dependencies]
+bytes = "1"
+getrandom = "0.2"
+hmac = "0.12"
+http = "1"
+kastron = { version = "0.1.0", path = "../..", features = ["full"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+tokio = { version = "1", features = [
+    "macros",
+    "net",
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }
+
+[lints.rust]
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+incompatible_msrv = "deny"

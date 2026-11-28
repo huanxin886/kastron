@@ -1,0 +1,867 @@
+# ==============================================================================
+# Kastron Unified Configuration Template (English, covers all 11 sections)
+# ==============================================================================
+#
+# Configuration Precedence (lowest to highest):
+#   1. Built-in safe defaults (KastronFileConfig::default)
+#   2. [server].preset capacity profile ("2c2g" / "4c8g" / "8c16g" / "custom", case-insensitive & trimmed)
+#   3. Explicit keys in this TOML or JSON file
+#   4. Environment variable overrides (prefix KASTRON__, double-underscore hierarchy,
+#      e.g. KASTRON__SERVER__MAX_BODY_BYTES=32MiB)
+#   5. Full per-field boundary and cross-section invariant validation (validate())
+#
+# Strict Guarantees:
+#   - Every schema struct enforces deny_unknown_fields: typos fail closed on startup.
+#   - Default maximum config file size is 2 MiB (UTF-8 without BOM), adjustable via ConfigLoader::with_max_file_bytes().
+#   - HumanDuration accepts compound suffixed strings (ns / us / µs / ms / s / m / h / d,
+#     e.g. "250ms", "15m", "1h30m", "90d") or non-negative integers (strictly milliseconds).
+#   - HumanBytes accepts binary IEC (KiB / MiB / GiB / TiB, base 1024), decimal SI
+#     (B / KB / MB / GB / TB, base 1000), or non-negative integers (bytes).
+#   - Advanced modules (openapi, reload, storage.sqlite_wal, wasm, ipc, cluster, deploy)
+#     are safely disabled by default (enabled = false), with self-contained replaceable
+#     examples documented below each section.
+#   - All active values match config/kastron.example.zh-CN.toml with zero bilingual drift.
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 1. [server] Listener Address & Runtime Capacity Budgets (RuntimeProfile)
+# ------------------------------------------------------------------------------
+[server]
+# TCP listener address (IP:port).
+# Unit: SocketAddr string | Default: "127.0.0.1:8080" | Range: valid IPv4/IPv6 SocketAddr
+# Tuning: Use 127.0.0.1:8080 for local dev/proxy; use 0.0.0.0:8080 inside containers as needed.
+bind_addr = "127.0.0.1:8080"
+
+# Capacity preset baseline applied to unspecified [server] and [timeouts] fields (trimmed & lowercased).
+# Unit: enum string | Default: "custom" | Allowed: "custom" | "2c2g" | "4c8g" | "8c16g"
+# Tuning: Pick "2c2g" for small VPS, "4c8g" for standard nodes, "8c16g" for high-spec nodes;
+#         individual fields below can still override any preset value.
+preset = "custom"
+
+# Tokio multi-threaded runtime worker thread count.
+# Unit: threads (integer) | Default: 4 (2c2g=2, 4c8g=4, 8c16g=8) | Range: >= 1
+# Tuning: Match available container/host vCPUs to avoid context-switch jitter.
+worker_threads = 4
+
+# Maximum simultaneous TCP connections (including idle Keep-Alive sockets).
+# Unit: connections (integer) | Default: 4096 (2c2g=256, 4c8g=1024, 8c16g=4096) | Range: 1..=Semaphore::MAX_PERMITS
+# Tuning: Keep below OS file descriptor limit (ulimit -n), reserving headroom for storage/outbound FDs.
+max_connections = 4096
+
+# Maximum in-flight requests executing concurrently.
+# Unit: requests (integer) | Default: 1024 (2c2g=64, 4c8g=256, 8c16g=512) | Range: 1..=max_connections
+# Tuning: Tighten to 64-512 for CPU-bound or single-writer SQLite workloads to cap tail latency and RSS.
+max_concurrency = 1024
+
+# Bounded waiting queue capacity once max_concurrency is saturated; 0 rejects immediately (503 + Retry-After).
+# Unit: requests (integer) | Default: 1024 (2c2g=128, 4c8g=512, 8c16g=1024) | Range: 0..=Semaphore::MAX_PERMITS (no overflow with max_concurrency)
+# Tuning: Typically 1x-2x max_concurrency; set to 0 for strict fail-fast latency budgets.
+max_wait_queue = 1024
+
+# Maximum allowed HTTP request body size (freely configurable up to 128 MiB; legacy 4 MiB cap removed).
+# Unit: HumanBytes | Default: "1MiB" (2c2g="256KiB", 4c8g="2MiB", 8c16g="2MiB") | Range: 1B..=128MiB
+# Tuning: Keep 256KiB-2MiB for JSON APIs; raise to 16MiB-64MiB (up to 128MiB) for upload/batch endpoints.
+max_body_bytes = "1MiB"
+
+# Maximum grace period for draining in-flight requests during graceful shutdown or reload.
+# Unit: HumanDuration | Default: "10s" (2c2g="5s", 4c8g="10s", 8c16g="15s") | Range: > 0 and <= 365d
+# Tuning: Slightly above normal p99 latency, and below orchestrator terminationGracePeriodSeconds.
+drain_grace_period = "10s"
+
+# Advisory single-process peak Resident Set Size (RSS) memory target.
+# Unit: HumanBytes | Default: "512MiB" (2c2g="128MiB", 4c8g="512MiB", 8c16g="2GiB") | Range: >= 16MiB
+# Tuning: Reserve ample RAM for OS page cache and SQLite/WASM; typically 10%-25% of host RAM.
+peak_rss_target_bytes = "512MiB"
+
+# ------------------------------------------------------------------------------
+# 2. [timeouts] HTTP Boundary & Streaming Timeouts
+# ------------------------------------------------------------------------------
+[timeouts]
+# Timeout for reading complete HTTP request headers (mitigates Slowloris attacks).
+# Unit: HumanDuration | Default: "10s" (all presets default to "10s") | Range: > 0 and <= 365d
+# Tuning: Use 5s-10s on public-facing edges; 10s is safe behind internal proxies.
+header_read = "10s"
+
+# Per-frame idle timeout while reading the HTTP request body: resets on every non-empty frame received
+# (NOT a total wall-clock deadline for the entire request body).
+# Unit: HumanDuration | Default: "15s" (2c2g="15s", 4c8g="30s", 8c16g="60s") | Range: > 0 and <= 365d
+# Tuning: Raise to 30s-60s for slow-link large uploads while bounding total size via max_body_bytes.
+body_read = "15s"
+
+# Maximum time allowed for a route handler to emit response headers (TTFB).
+# Unit: HumanDuration | Default: "30s" (2c2g="15s", 4c8g="30s", 8c16g="60s") | Range: > 0 and <= 365d
+# Tuning: Cover downstream dependency timeout budgets plus a small margin to prevent unbounded hangs.
+handler_header = "30s"
+
+# Maximum idle interval without data frames on streaming responses (SSE / chunked bodies).
+# Unit: HumanDuration | Default: "60s" (2c2g="30s", 4c8g="60s", 8c16g="120s") | Range: > 0 and <= 365d
+# Tuning: For long-lived SSE streams, keep stream_idle > 2x your server heartbeat interval.
+stream_idle = "60s"
+
+# ------------------------------------------------------------------------------
+# 3. [auth] API Key & Optional Two-Factor TOTP Entry Policy
+# ------------------------------------------------------------------------------
+[auth]
+# Enable authentication header extraction and policy builders (false makes to_api_key_header_source / to_hx_auth_policy return Ok(None)).
+# Unit: bool | Default: true | Range: true / false
+# Tuning: Keep true in production; disable only for purely public static/health prototypes.
+enabled = true
+
+# Custom HTTP request header carrying the API Key (case-insensitive, normalized to lowercase; enforced by HxApiKeyTotpVerifier).
+# Unit: HTTP HeaderName string | Default: "x-api-key" | Constraints: non-empty, valid HeaderName, not "authorization", distinct from totp_header
+# Tuning: Prefer an x-* custom header; use allow_bearer_fallback below for Authorization: Bearer compatibility.
+api_key_header = "x-api-key"
+
+# Whether to fall back to `Authorization: Bearer <token>` when api_key_header is absent (false strictly rejects Bearer).
+# Unit: bool | Default: true | Range: true / false
+# Tuning: Set false for strict machine-to-machine APIs that mandate a dedicated header only.
+allow_bearer_fallback = true
+
+# Custom HTTP request header carrying the two-factor TOTP code (enforced by HxApiKeyTotpVerifier).
+# Unit: HTTP HeaderName string | Default: "x-totp-token" | Constraints: non-empty, valid HeaderName, not "authorization", distinct from api_key_header
+# Tuning: Clients must send this header alongside the API key when require_totp = true.
+totp_header = "x-totp-token"
+
+# Enforce two-factor TOTP verification (Note: AuthConfig defaults to false while Rust HxAuthPolicy::default() defaults to true;
+# to_hx_auth_policy() faithfully forwards all 5 policy fields configured here).
+# Unit: bool | Default: false | Range: true / false
+# Tuning: Explicitly set true for privileged admin endpoints and Hx-Api production deployments.
+require_totp = false
+
+# Tolerated TOTP clock drift window in 30-second steps (±N steps).
+# Unit: steps (integer) | Default: 1 (±30s tolerance) | Range: 0..=2
+# Constraint: Must match storage.sqlite_wal.totp_window_steps when auth.enabled, auth.require_totp,
+#             and storage.sqlite_wal.enabled are all true.
+# Tuning: Keep 1 with NTP-synced hosts; set 0 for strictest replay window.
+totp_window_steps = 1
+
+# ------------------------------------------------------------------------------
+# 4. [logging] Structured Non-Blocking Tracing Subscriber
+# ------------------------------------------------------------------------------
+[logging]
+# Enable the built-in non-blocking logging configuration.
+# Unit: bool | Default: true | Range: true / false
+# Tuning: Keep true normally; set false only if the host installs its own tracing subscriber.
+enabled = true
+
+# Log output serialization format.
+# Unit: enum string | Default: "pretty" | Allowed: "json" | "pretty" | "compact"
+# Note: "json" maps to LogFormat::Json (ansi defaults to false); "pretty" and "compact" map to
+#       LogFormat::Compact (ansi defaults to true).
+# Tuning: Use "pretty"/"compact" locally; strongly prefer "json" for container/ELK/Loki ingestion.
+format = "pretty"
+
+# Emit ANSI color escape sequences (optional; when omitted, inferred from format: json=false, others=true).
+# Unit: Option<bool> | Default: omitted (None) | Range: true / false
+# Tuning: Uncomment and set false when redirecting logs to plain files or non-TTY collectors.
+# ansi = false
+
+# Initial global log level filter (still dynamically adjustable at runtime via LogLevelHandle).
+# Unit: enum string | Default: "info" | Allowed: "off" | "error" | "warn" | "info" | "debug" | "trace"
+# Tuning: Keep "info" in production; override temporarily via KASTRON__LOGGING__LEVEL=debug during incidents.
+level = "info"
+
+# Bounded channel capacity for the non-blocking log writer (drops & counts on full; never blocks request threads).
+# Unit: events (integer) | Default: 1024 | Range: 1..=1048576
+# Tuning: Raise to 4096-16384 on high-QPS nodes to absorb bursty log spikes without drops.
+queue_capacity = 1024
+
+# ------------------------------------------------------------------------------
+# 5. [openapi] OpenAPI 3.1 Spec & Interactive Docs Viewer
+# ------------------------------------------------------------------------------
+[openapi]
+# Enable OpenAPI 3.1 specification and docs routes (disabled by default for minimal attack surface).
+# Unit: bool | Default: false | Range: true / false
+# Tuning: Enable only on internal/staging networks or behind a protected AccessPolicy.
+enabled = false
+
+# OpenAPI document title (openapi.info.title).
+# Unit: string | Default: "Kastron API" | Constraint: non-empty when enabled = true
+title = "Kastron API"
+
+# OpenAPI document version (openapi.info.version).
+# Unit: string | Default: "0.1.0" | Constraint: non-empty when enabled = true
+version = "0.1.0"
+
+# Optional short OpenAPI summary (openapi.info.summary).
+# Unit: Option<String> | Default: omitted (None)
+# summary = "Kastron unified gateway API"
+
+# Optional detailed OpenAPI description (openapi.info.description).
+# Unit: Option<String> | Default: omitted (None)
+# description = "Kastron unified backend API specification"
+
+# OpenAPI 3.1 server list (empty by default; replace with [[openapi.servers]] array-of-tables as shown below).
+# Unit: array of OpenApiServerConfig (url required, description optional) | Default: []
+servers = []
+
+# Interactive documentation UI rendering mode (maps directly to kastron::DocsUiMode).
+# Unit: enum string | Default: "inline_minimal"
+# Allowed: "disabled" | "inline_minimal" | "scalar_cdn" (alias "scalar") | "swagger_cdn" (alias "swagger")
+# Tuning: Use "inline_minimal" for zero external assets; "disabled" for JSON-only; CDN modes require
+#         pinned immutable HTTPS URLs plus SRI hashes.
+docs_ui_mode = "inline_minimal"
+
+# Route path serving the OpenAPI 3.1 JSON document.
+# Unit: static route path | Default: "/openapi.json"
+# Constraints: starts with "/", printable ASCII only; forbids "//", "\", "?", "#", "{", "}", dot segments ("."/".."),
+#              encoded traversal (%2e/%2f/%5c/%00), ":param", and "*wildcard"
+spec_path = "/openapi.json"
+
+# Route path serving the interactive docs HTML page (active when docs_ui_mode != "disabled").
+# Unit: static route path | Default: "/docs" | Constraints: same as spec_path, and distinct from spec_path
+docs_path = "/docs"
+
+# Internal RouteId for the OpenAPI JSON endpoint.
+# Unit: string | Default: "kastron.openapi.json" | Constraint: non-blank when enabled = true
+spec_route_id = "kastron.openapi.json"
+
+# Internal RouteId for the interactive docs endpoint (active when docs_ui_mode != "disabled").
+# Unit: string | Default: "kastron.openapi.docs" | Constraint: non-blank and distinct from spec_route_id
+docs_route_id = "kastron.openapi.docs"
+
+# Whether to include OpenAPI's own routes (spec_path / docs_path) inside the generated spec.
+# Unit: bool | Default: false | Range: true / false
+include_self_routes = false
+
+# --- [OpenAPI Self-Contained Replaceable Example: Scalar CDN + Servers] ---
+# To enable a pinned CDN docs viewer, replace the entire `[openapi]` section above with this block:
+# >>> EXAMPLE_OPENAPI_CDN_START
+# [openapi]
+# enabled = true
+# title = "Kastron API"
+# version = "1.0.0"
+# summary = "Kastron Production Gateway"
+# description = "OpenAPI 3.1 spec served with pinned Scalar CDN + SRI"
+# docs_ui_mode = "scalar_cdn"
+# spec_path = "/openapi.json"
+# docs_path = "/docs"
+# spec_route_id = "kastron.openapi.json"
+# docs_route_id = "kastron.openapi.docs"
+# include_self_routes = false
+# scalar_script_url = "https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.25.0/dist/browser/standalone.js"
+# scalar_integrity = "sha384-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+# # When using docs_ui_mode = "swagger_cdn", set these 4 fields instead:
+# # swagger_css_url = "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.17.14/swagger-ui.css"
+# # swagger_css_integrity = "sha384-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+# # swagger_bundle_js_url = "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.17.14/swagger-ui-bundle.js"
+# # swagger_bundle_js_integrity = "sha384-CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+#
+# [[openapi.servers]]
+# url = "https://api.example.com"
+# description = "Production endpoint"
+# <<< EXAMPLE_OPENAPI_CDN_END
+
+# ------------------------------------------------------------------------------
+# 6. [reload] Atomic Snapshot Hot-Reload Drain & Shutdown Budgets
+# ------------------------------------------------------------------------------
+[reload]
+# Enable hot-reload drain configuration (disabled by default for simple stateless services).
+# Unit: bool | Default: false | Range: true / false
+enabled = false
+
+# Maximum time to wait for in-flight requests on the previous snapshot to finish after swap.
+# Unit: HumanDuration | Default: "10s" | Range: > 0 and <= 365d
+# Tuning: Set to 1.5x-2x typical slow-request duration so rolling reloads rarely abort active requests.
+snapshot_drain_timeout = "10s"
+
+# Maximum time allowed for previous-generation managed modules to execute graceful shutdown hooks.
+# Unit: HumanDuration | Default: "5s" | Range: > 0 and <= 365d
+# Tuning: Must cover in-memory buffer flushes (metrics batch flush, pool drain).
+module_shutdown_timeout = "5s"
+
+# Final grace period before force-cancelling tasks that outlived snapshot_drain_timeout.
+# Unit: HumanDuration | Default: "200ms" | Range: > 0 and <= 365d
+# Tuning: Keep within 100ms-500ms to promptly reclaim leaked tasks and old snapshot memory.
+force_cancel_grace = "200ms"
+
+# ------------------------------------------------------------------------------
+# 7. [storage.sqlite_wal] Single-Node SQLite WAL Narrow Storage
+# ------------------------------------------------------------------------------
+[storage.sqlite_wal]
+# Enable single-node SQLite WAL storage (disabled by default).
+# Unit: bool | Default: false | Range: true / false
+enabled = false
+
+# Filesystem path to the SQLite database file (":memory:" is forbidden because the separate read pool requires a shared file).
+# Unit: file path string | Default: "data/kastron.db" | Constraints: non-empty, not ":memory:"
+# Tuning: Store on local SSD; avoid NFS/SMB network mounts to prevent WAL locking corruption.
+db_path = "data/kastron.db"
+
+# Number of dedicated read-only connections (SQLITE_OPEN_READ_ONLY + PRAGMA query_only=ON).
+# Unit: connections (integer) | Default: 4 | Range: 1..=64
+# Tuning: Keep 4 on 2C2G; raise to 8-16 on 4C8G/8C16G read-heavy workloads.
+read_pool_size = 4
+
+# SQLite kernel lock busy timeout (PRAGMA busy_timeout).
+# Unit: HumanDuration (whole milliseconds) | Default: "250ms" | Range: 1ms..=30s
+# Tuning: Keep short alongside the bounded single-writer queue to avoid stalling worker threads.
+busy_timeout = "250ms"
+
+# End-to-end wait budget per write task (queue + commit); exceeded writes roll back and return 503 + Retry-After.
+# Unit: HumanDuration (whole milliseconds) | Default: "150ms" | Range: 1ms..=30s
+# Tuning: Set according to acceptable write latency (typically 100ms-500ms) to prevent write avalanches.
+write_wait_budget = "150ms"
+
+# Bounded capacity of the single-writer serialization queue.
+# Unit: tasks (integer) | Default: 128 | Range: 1..=4096
+# Tuning: Keep 128 on 2C2G; 256-512 for heavier write bursts without exceeding write_wait_budget.
+max_write_queue = 128
+
+# Automatic WAL checkpoint threshold in database pages (PRAGMA wal_autocheckpoint).
+# Unit: pages (integer, typically 4KiB/page) | Default: 1000 (~4MiB) | Range: >= 1
+# Tuning: 500-2000 balances write amplification against WAL index lookup cost.
+wal_autocheckpoint_pages = 1000
+
+# Soft WAL file size threshold triggering background online PASSIVE / TRUNCATE checkpointing.
+# Unit: HumanBytes | Default: "16MiB" | Range: >= 64KiB
+# Tuning: Keep 16MiB on 2C2G to bound disk and page cache usage; raise to 32MiB-64MiB for heavy writes.
+max_wal_bytes_soft = "16MiB"
+
+# Periodic interval for idempotently flushing in-memory aggregated metrics batches to disk.
+# Unit: HumanDuration (whole milliseconds) | Default: "500ms" | Range: >= 1ms
+# Tuning: 500ms-2s eliminates per-request write amplification; graceful shutdown flushes all remaining hits.
+metrics_flush_interval = "500ms"
+
+# Tolerated TOTP clock drift steps (±N steps of 30s) for atomic replay-protected verification.
+# Unit: steps (integer) | Default: 1 | Range: 0..=2
+# Constraint: Must equal auth.totp_window_steps when auth.enabled and auth.require_totp are true.
+totp_window_steps = 1
+
+# Debounce interval for persisting API key last_used_at timestamps (prevents hot-path write amplification).
+# Unit: HumanDuration (whole seconds) | Default: "30s" | Range: >= 1s
+usage_touch_debounce = "30s"
+
+# Sliding window duration for counting authentication/login failures per client peer IP.
+# Unit: HumanDuration (whole seconds) | Default: "15m" | Range: >= 1s
+login_failure_window = "15m"
+
+# Consecutive failure threshold within login_failure_window that triggers an IP ban.
+# Unit: failures (integer) | Default: 5 | Range: >= 1
+login_failure_ban_threshold = 5
+
+# Duration of the temporary client peer IP ban after reaching login_failure_ban_threshold.
+# Unit: HumanDuration (whole seconds) | Default: "15m" | Range: >= 1s
+login_failure_ban_duration = "15m"
+
+# ------------------------------------------------------------------------------
+# 8. [wasm] Stateless WebAssembly Component Sandbox Runtime
+# ------------------------------------------------------------------------------
+[wasm]
+# Enable the in-process stateless WASM plugin sandbox (disabled by default).
+# Security Note: In-process WASM is only for trusted, audited organizational code;
+#                untrusted multi-tenant code must run in OS-process isolation.
+# Unit: bool | Default: false | Range: true / false
+enabled = false
+
+# Wasmtime instance and linear memory allocation strategy.
+# Unit: enum string | Default: "on_demand" | Allowed: "on_demand" | "pooling"
+# Tuning: Use "on_demand" for low idle RAM; use "pooling" for low-latency high-concurrency production.
+allocation_strategy = "on_demand"
+
+# Allow WASM plugins to emit Set-Cookie response headers (default false to protect host session cookies).
+# Unit: bool | Default: false | Range: true / false
+allow_response_set_cookie = false
+
+[wasm.pooling]
+# Effective when allocation_strategy = "pooling". Pooling mode enforces:
+#   total_component_instances / total_stacks / total_memories / total_tables >= wasm.limits.max_concurrent_invocations
+#   max_memory_size >= wasm.limits.max_memory_bytes
+#   table_elements >= wasm.limits.max_table_elements
+
+# Pre-allocated Component instance slot count (Default: 32 | Range: 1..=1024)
+total_component_instances = 32
+
+# Pre-allocated Core instance slot count (Default: 64 | Range: 1..=4096)
+total_core_instances = 64
+
+# Pre-allocated linear memory slot count (Default: 64 | Range: 1..=4096)
+total_memories = 64
+
+# Pre-allocated function table slot count (Default: 64 | Range: 1..=4096)
+total_tables = 64
+
+# Pre-allocated async execution stack slot count (Default: 32 | Range: 1..=1024)
+total_stacks = 32
+
+# Maximum byte capacity per pre-allocated linear memory slot (Default: "16MiB" | Range: 64KiB..=256MiB)
+max_memory_size = "16MiB"
+
+# Maximum element count per pre-allocated function table slot (Default: 1024 | Range: 1..=65536)
+table_elements = 1024
+
+# Maximum linear memories allowed per Component (Default: 4 | Range: 1..=16)
+max_memories_per_component = 4
+
+# Maximum function tables allowed per Component (Default: 8 | Range: 1..=64)
+max_tables_per_component = 8
+
+# Maximum Core instances allowed per Component (Default: 8 | Range: 1..=64)
+max_core_instances_per_component = 8
+
+[wasm.limits]
+# Maximum allowed size of a single WASM Component binary artifact (Default: "4MiB" | Range: 1KiB..=16MiB)
+max_component_bytes = "4MiB"
+
+# Maximum concurrent Cranelift compilation jobs (Default: 2 | Range: 1..=16)
+max_concurrent_compiles = 2
+
+# Maximum queued compilation requests (Default: 16 | Range: 0..=256)
+max_compile_wait_queue = 16
+
+# Total queued WASM bytes across pending compilations (Default: "32MiB" | Range: 0B..=512MiB)
+max_compile_queued_bytes = "32MiB"
+
+# Maximum wall-clock timeout for compiling a single Component (Default: "10s" | Range: 10ms..=60s)
+compile_timeout = "10s"
+
+# Maximum compiled Components retained in LRU cache (Default: 64 | Range: 1..=1024)
+max_cached_components = 64
+
+# Maximum aggregate bytes of compiled Components in cache (Default: "64MiB" | Range: 1KiB..=1GiB)
+max_cached_component_bytes = "64MiB"
+
+# Maximum concurrent in-flight WASM invocations (Default: 32 | Range: 1..=1024)
+max_concurrent_invocations = 32
+
+# Bounded queue depth when max_concurrent_invocations is saturated (Default: 64 | Range: 0..=4096)
+max_wait_queue = 64
+
+# Hard cap on Guest linear memory per invocation (Default: "16MiB" | Range: 64KiB..=256MiB)
+max_memory_bytes = "16MiB"
+
+# Hard cap on Guest function table elements per invocation (Default: 1024 | Range: 1..=65536)
+max_table_elements = 1024
+
+# Maximum Wasmtime instances per invocation (Default: 8 | Range: 1..=64)
+max_instances = 8
+
+# Maximum function tables per invocation (Default: 8 | Range: 1..=64)
+max_tables = 8
+
+# Maximum linear memories per invocation (Default: 4 | Range: 1..=16)
+max_memories = 4
+
+# Hard cap on host-side buffer/object allocations per invocation (Default: "4MiB" | Range: 1KiB..=64MiB)
+max_host_alloc_bytes = "4MiB"
+
+# Maximum open host resource handles per invocation (Default: 16 | Range: 1..=256)
+max_host_handles = 16
+
+# Maximum host I/O calls (KV + outbound HTTP) per invocation (Default: 8 | Range: 0..=128)
+max_host_io_calls = 8
+
+# Maximum log entries emitted by a plugin per invocation (Default: 32 | Range: 0..=512)
+max_log_entries = 32
+
+# Maximum total log bytes emitted by a plugin per invocation (Default: "8KiB" | Range: 0B..=256KiB)
+max_log_bytes = "8KiB"
+
+# Maximum HTTP request body size passed into a WASM plugin (Default: "1MiB" | Range: 0B..=16MiB)
+max_request_body_bytes = "1MiB"
+
+# Maximum HTTP response body size returned by a WASM plugin (Default: "1MiB" | Range: 0B..=16MiB)
+max_response_body_bytes = "1MiB"
+
+# Maximum HTTP header count in plugin requests/responses (Default: 64 | Range: 0..=256)
+max_headers = 64
+
+# Maximum total HTTP header bytes in plugin requests/responses (Default: "16KiB" | Range: 0B..=128KiB)
+max_header_bytes = "16KiB"
+
+# Wasmtime epoch interruption ticker interval (Default: "10ms" | Range: 1ms..=1s)
+epoch_tick_interval = "10ms"
+
+# Default wall-clock timeout per WASM invocation (Default: "5s" | Range: 5ms..=60s)
+default_invocation_timeout = "5s"
+
+# Default timeout per single host I/O call (Default: "1s" | Range: 5ms..=30s)
+host_io_call_timeout = "1s"
+
+[wasm.default_capabilities]
+# Least-privilege default host capabilities (deny-all by default; grant explicitly per plugin).
+# Allow quota-bounded host log emission (Default: false)
+allow_log = false
+
+# Allow querying current Unix epoch milliseconds (Default: false; returns 0 when denied)
+allow_clock = false
+
+# Allowed KV key prefix whitelist (Default: []; empty denies all KV reads)
+allowed_kv_prefixes = []
+
+# Allow host-mediated outbound HTTP requests (Default: false)
+allow_host_http = false
+
+# Exact lowercase outbound HTTP host whitelist ("host" or "host:port"; rejects invalid ports like :0 or :65536, "*", and whitespace)
+allowed_http_hosts = []
+
+# Allow connections to private RFC1918 / loopback / link-local / CGNAT / ULA IPs (Default: false for SSRF defense)
+allow_private_ips = false
+
+# Allow automatic HTTP 3xx redirect following (Default: false to prevent host-whitelist bypass)
+allow_redirects = false
+
+# ------------------------------------------------------------------------------
+# 9. [ipc] Out-of-Process Managed Sandbox Sidecar Plugins (Windows-first)
+# ------------------------------------------------------------------------------
+[ipc]
+# Enable out-of-process managed IPC sidecar plugins (disabled by default).
+# Unit: bool | Default: false | Range: true / false
+enabled = false
+
+# Registered managed plugins (empty by default; replace this entire `[ipc]` section with the block below to declare `[[ipc.plugins]]`).
+plugins = []
+
+# --- [IPC Self-Contained Replaceable Example] ---
+# To enable managed sidecar plugins, replace the entire `[ipc]` section above (including `plugins = []`) with this block:
+# Note: All IPC timeouts must be within 1ms..=365d. Setting resource_policy.memory_limit_bytes = "0B" (or 0 / "unlimited" / JSON null)
+#       explicitly disables the Job Object memory cap (None) and round-trips losslessly as "0B" in TOML without reviving 256MiB.
+# >>> EXAMPLE_IPC_START
+# [ipc]
+# enabled = true
+#
+# [[ipc.plugins]]
+# plugin_id = "echo-worker"
+# executable_path = "C:/kastron/plugins/echo-worker.exe"
+# expected_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+# working_dir = "C:/kastron/plugin-work/echo-worker"
+# args = ["--stdio"]
+# privilege_mode = "restricted_current_user"
+# # When using privilege_mode = "external_low_privilege_sid", set a dedicated low-privilege account SID:
+# # allowed_peer_sid = "S-1-5-21-3623811015-3361044348-30300820-1013"
+#
+# [ipc.plugins.protocol_budgets]
+# max_frame_bytes = "1088KiB"
+# max_headers = 64
+# max_header_bytes = "16KiB"
+# max_body_bytes = "1MiB"
+# max_inflight = 32
+# max_queue = 64
+# handshake_timeout = "5s"
+# default_request_timeout = "10s"
+# allowed_request_headers = ["accept", "content-type", "x-request-id"]
+#
+# [ipc.plugins.resource_policy]
+# allowed_env = { LOG_FORMAT = "json" }
+# # Use "0B" to explicitly disable the memory limit (None); non-zero values must be >= 1MiB (Default: "256MiB")
+# memory_limit_bytes = "256MiB"
+# active_process_limit = 4
+# inherit_stdio = false
+#
+# [ipc.plugins.supervisor]
+# heartbeat_interval = "5s"
+# heartbeat_timeout = "15s"
+# restart_backoff_initial = "200ms"
+# restart_backoff_max = "10s"
+# restart_backoff_multiplier = 2
+# circuit_window = "30s"
+# circuit_failure_threshold = 5
+# circuit_cooldown = "15s"
+# shutdown_grace = "5s"
+# session_token_ttl = "30s"
+# <<< EXAMPLE_IPC_END
+
+# ------------------------------------------------------------------------------
+# 10. [cluster] Master / Worker mTLS Dual-Channel Reverse Tunnel Cluster
+# ------------------------------------------------------------------------------
+[cluster]
+# Enable cluster mode (disabled by default; keep false for single-node deployments).
+# Unit: bool | Default: false | Range: true / false
+enabled = false
+
+# Cluster node role (Workers strictly enforce zero-inbound: outbound dial to Master only).
+# Unit: enum string | Default: "worker" | Allowed: "master" | "worker"
+role = "worker"
+
+# mTLS SPIFFE trust domain (locked to "kastron" to match kastron-cluster spiffe://kastron/; other values are rejected when enabled = true).
+# Unit: fixed string | Default: "kastron" | Constraint: must be "kastron"
+trust_domain = "kastron"
+
+# Logical deployment environment (e.g. dev / staging / prod).
+# Constraint: On a Worker with [deploy] enabled, must match deploy.capability_ceiling.allowed_env.
+# Unit: cluster identifier | Default: "dev"
+env = "dev"
+
+# Logical node group (used for routing and deployment scoping).
+# Constraint: On a Worker with [deploy] enabled, must match deploy.capability_ceiling.allowed_node_group.
+# Unit: cluster identifier | Default: "default"
+node_group = "default"
+
+# Unique node identifier matching the mTLS certificate identity.
+# Unit: cluster identifier | Default: "node-01"
+node_id = "node-01"
+
+[cluster.transport]
+# Note: All cluster timeouts must be within 1ms..=365d, with millisecond-precision checks
+#       lease_ttl_ms > heartbeat_interval_ms and reconnect_max_backoff_ms >= reconnect_initial_backoff_ms.
+
+# Enable TCP_NODELAY on cluster sockets (Default: true)
+tcp_nodelay = true
+
+# TLS and control-plane handshake timeout (Default: "5s" | Range: 1ms..=365d)
+handshake_timeout = "5s"
+
+# Interval between Worker control-channel heartbeats (Default: "5s" | Range: 1ms..=365d)
+heartbeat_interval = "5s"
+
+# Timeout waiting for a single heartbeat acknowledgment (Default: "3s" | Range: 1ms..=365d)
+heartbeat_timeout = "3s"
+
+# Consecutive missed heartbeats before declaring the link dead (Default: 3 | Range: >= 1)
+heartbeat_miss_limit = 3
+
+# Master-side session lease TTL (Default: "15s" | Constraint: > heartbeat_interval in ms and <= 365d)
+lease_ttl = "15s"
+
+# Initial exponential backoff for Worker reconnection attempts (Default: "500ms" | Range: 1ms..=365d)
+reconnect_initial_backoff = "500ms"
+
+# Maximum exponential backoff for Worker reconnection attempts (Default: "30s" | Constraint: >= reconnect_initial_backoff and <= 365d)
+reconnect_max_backoff = "30s"
+
+# Default timeout for forwarded requests traversing the cluster tunnel (Default: "10s" | Range: 1ms..=365d)
+request_timeout = "10s"
+
+# Timeout for opening a new Yamux substream (Default: "2s" | Range: 1ms..=365d)
+stream_open_timeout = "2s"
+
+# Grace period for closing active substreams during tunnel shutdown (Default: "3s" | Range: 1ms..=365d)
+close_grace = "3s"
+
+[cluster.transport.control_yamux]
+# Physically isolated Yamux budget for the control channel (immune to data-plane head-of-line blocking).
+max_num_streams = 16
+max_connection_receive_window = "4MiB"
+split_send_size = "16KiB"
+open_queue_capacity = 64
+inbound_queue_capacity = 64
+
+[cluster.transport.data_yamux]
+# Physically isolated Yamux budget for the data-plane channel.
+max_num_streams = 64
+max_connection_receive_window = "16MiB"
+split_send_size = "16KiB"
+open_queue_capacity = 64
+inbound_queue_capacity = 64
+
+[cluster.protocol_limits]
+# Maximum cluster wire frame size (Default: "1088KiB" = 1MiB + 64KiB | Range: 1KiB..=16MiB)
+max_frame_bytes = "1088KiB"
+
+# Maximum HTTP header count per forwarded request/response (Default: 64 | Range: 1..=256)
+max_headers = 64
+
+# Maximum total HTTP header bytes per forwarded request/response (Default: "16KiB" | Range: 256B..=128KiB and <= max_frame_bytes)
+max_header_bytes = "16KiB"
+
+# Maximum HTTP body bytes per forwarded request/response (Default: "1MiB" | Range: 0B..=16MiB and <= max_frame_bytes)
+max_body_bytes = "1MiB"
+
+# --- [Cluster Self-Contained Replaceable Example: Master Role] ---
+# To enable Master mode, replace the `[cluster]` header and top-level keys above with this block (avoid duplicate keys):
+# >>> EXAMPLE_CLUSTER_MASTER_START
+# [cluster]
+# enabled = true
+# role = "master"
+# trust_domain = "kastron"
+# env = "prod"
+# node_group = "control-plane"
+# node_id = "master-01"
+# control_bind_addr = "0.0.0.0:7443"
+# data_bind_addr = "0.0.0.0:7444"
+# cert_pem_path = "certs/master.pem"
+# key_pem_path = "certs/master.key"
+# ca_pem_path = "certs/ca.pem"
+# revocation_list_path = "certs/revoked.json"
+# <<< EXAMPLE_CLUSTER_MASTER_END
+#
+# --- [Cluster Self-Contained Replaceable Example: Worker Role] ---
+# To enable zero-inbound Worker mode, replace the `[cluster]` header and top-level keys above with this block (never set bind addrs):
+# >>> EXAMPLE_CLUSTER_WORKER_START
+# [cluster]
+# enabled = true
+# role = "worker"
+# trust_domain = "kastron"
+# env = "prod"
+# node_group = "edge-cn"
+# node_id = "worker-01"
+# master_control_addr = "10.0.0.10:7443"
+# master_data_addr = "10.0.0.10:7444"
+# cert_pem_path = "certs/worker.pem"
+# key_pem_path = "certs/worker.key"
+# ca_pem_path = "certs/ca.pem"
+# revocation_list_path = "certs/revoked.json"
+# <<< EXAMPLE_CLUSTER_WORKER_END
+
+# ------------------------------------------------------------------------------
+# 11. [deploy] Signed Remote WASM Deployment & Crash-Recoverable Lifecycle
+# ------------------------------------------------------------------------------
+[deploy]
+# Enable the Worker-side signed remote WASM deployment agent (disabled by default; requires an independent Ed25519 trust root).
+# Unit: bool | Default: false | Range: true / false
+enabled = false
+
+# Local persistence directory for artifact staging and crash-recovery WAL journal.
+# Unit: directory path string | Default: "data/deploy" | Constraints: non-empty, no ".."
+state_dir = "data/deploy"
+
+# Controlled deployment endpoint path exposed over the cluster data tunnel.
+# Setting "" (empty string, or JSON null / empty env) explicitly disables tunnel deploys (None) and round-trips losslessly as "" in TOML.
+# Unit: Option<String> | Default: "/__kastron_deploy/apply" | Constraints: safe route path, cannot be "/"
+admin_path = "/__kastron_deploy/apply"
+
+# Maximum JSON payload size accepted by the deployment endpoint (prevents oversized body amplification).
+# Unit: HumanBytes | Default: "16MiB" | Range: >= 1KiB
+max_deploy_body_bytes = "16MiB"
+
+# Business path-prefix to DeploymentScope routing table (empty by default; replace with [[deploy.routes]] as shown below).
+# Unit: array of DeployRouteMapping (prefix, env, node_group, module_id) | Default: []
+routes = []
+
+# Health-probe timeout before activating a new generation (clamped by 30s hard cap and module invocation_timeout).
+# Unit: HumanDuration | Default: "5s" | Range: 1ms..=30s
+probe_timeout = "5s"
+
+# Maximum concurrent online Running deployment scopes (isolated per-generation runtimes).
+# Unit: scopes (integer) | Default: 64 | Range: 1..=512
+max_active_scopes = 64
+
+# Maximum concurrent in-flight per-scope serialization locks.
+# Unit: locks (integer) | Default: 128 | Range: 1..=2048
+max_scope_locks = 128
+
+# Number of recent committed deployment receipts retained per scope.
+# Unit: entries (integer) | Default: 64 | Range: >= 1
+max_committed_history = 64
+
+[deploy.trust_root]
+# Independent local deployment trust root: artifact publishers and deployment authorizers MUST use separate keys.
+# Note: Pubkey lists are empty by default; to enable [deploy], replace the entire `[deploy]` block with the example below.
+
+# Signature threshold for SignedArtifactManifest verification (Default: 1 | Range: 1..=min(len(pubkeys), 32))
+artifact_publisher_threshold = 1
+
+# Artifact publisher Ed25519 public keys (64-char lowercase hex canonical non-weak keys, empty by default)
+artifact_publisher_pubkeys_hex = []
+
+# Signature threshold for SignedDeploymentAuthorization verification (Default: 1 | Range: 1..=min(len(pubkeys), 32))
+deployment_authorizer_threshold = 1
+
+# Deployment authorizer Ed25519 public keys (64-char lowercase hex, strictly disjoint from publishers, empty by default)
+deployment_authorizer_pubkeys_hex = []
+
+# Revoked key IDs (KeyId = SHA-256(verifying_key) as 64-char lowercase hex; remaining active keys must keep quorum)
+revoked_key_ids = []
+
+# Maximum tolerated forward clock skew (whole seconds | Default: "60s" | Range: >= 0s)
+max_clock_skew = "60s"
+
+# Maximum allowed validity span for artifact manifests (whole seconds | Default: "90d" | Range: >= 1s)
+max_artifact_ttl = "90d"
+
+# Maximum allowed validity span for deployment authorizations (whole seconds | Default: "24h" | Range: >= 1s)
+max_auth_ttl = "24h"
+
+[deploy.capability_ceiling]
+# Immutable local capability and resource hard ceiling: no remote signed deployment may exceed these bounds.
+
+# Allowed deployment target environment (forced to match cluster.env on a cluster Worker | Default: "dev")
+allowed_env = "dev"
+
+# Allowed deployment target node group (forced to match cluster.node_group on a cluster Worker | Default: "default")
+allowed_node_group = "default"
+
+# Capability ceiling: whether remote modules may request host logging (Default: false)
+allow_log = false
+
+# Capability ceiling: whether remote modules may request host clock access (Default: false)
+allow_clock = false
+
+# Capability ceiling: upper-bound allowlist of KV prefixes (Default: [])
+allowed_kv_prefixes = []
+
+# Capability ceiling: upper-bound allowlist of outbound HTTP hosts (Default: [])
+allowed_http_hosts = []
+
+# Capability ceiling: whether remote modules may access private/loopback IP ranges (Default: false for SSRF defense)
+allow_private_ips = false
+
+# Capability ceiling: whether remote modules may follow HTTP redirects (hard security invariant: MUST remain false)
+allow_redirects = false
+
+# Ceiling on per-invocation Guest linear memory (Default: "16MiB" | Range: 64KiB..=256MiB)
+max_memory_bytes = "16MiB"
+
+# Ceiling on per-invocation timeout (exact multiple of 1ms | Default: "5s" | Range: 5ms..=60s)
+max_invocation_timeout = "5s"
+
+# Ceiling on host I/O calls per invocation (Default: 8 | Range: 0..=128)
+max_host_io_calls = 8
+
+# Ceiling on host-side allocation bytes per invocation (Default: "4MiB" | Range: 1KiB..=64MiB)
+max_host_alloc_bytes = "4MiB"
+
+# Ceiling on log entries per invocation (Default: 32 | Range: 0..=512)
+max_log_entries = 32
+
+# Ceiling on total log bytes per invocation (Default: "8KiB" | Range: 0B..=256KiB)
+max_log_bytes = "8KiB"
+
+# Ceiling on single remote WASM artifact size (Default: "4MiB" | Range: 1KiB..=16MiB)
+max_artifact_bytes = "4MiB"
+
+# Ceiling on total disk bytes used by local staging store (Default: "16MiB" | Range: max_artifact_bytes..=256MiB)
+max_staging_bytes = "16MiB"
+
+# Ceiling on historical artifacts retained on disk for rollback (Default: 8 | Range: 1..=256)
+max_retained_artifacts = 8
+
+# --- [Deploy Self-Contained Replaceable Example: Trust Root + Routes + Ceiling] ---
+# To enable signed remote deployments, replace the entire `[deploy]` through `[deploy.capability_ceiling]`
+# region above with this block (RFC 8032 test vectors only; replace with real offline HSM/KMS keys in production):
+# >>> EXAMPLE_DEPLOY_START
+# [deploy]
+# enabled = true
+# state_dir = "data/deploy"
+# admin_path = "/__kastron_deploy/apply"
+# max_deploy_body_bytes = "16MiB"
+# probe_timeout = "5s"
+# max_active_scopes = 32
+# max_scope_locks = 64
+# max_committed_history = 64
+#
+# [[deploy.routes]]
+# prefix = "/plugins/echo"
+# env = "prod"
+# node_group = "edge-cn"
+# module_id = "echo-mod"
+#
+# [deploy.trust_root]
+# artifact_publisher_threshold = 1
+# artifact_publisher_pubkeys_hex = ["d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"]
+# deployment_authorizer_threshold = 1
+# deployment_authorizer_pubkeys_hex = ["3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"]
+# revoked_key_ids = []
+# max_clock_skew = "60s"
+# max_artifact_ttl = "90d"
+# max_auth_ttl = "24h"
+#
+# [deploy.capability_ceiling]
+# allowed_env = "prod"
+# allowed_node_group = "edge-cn"
+# allow_log = true
+# allow_clock = false
+# allowed_kv_prefixes = ["tenant/"]
+# allowed_http_hosts = ["api.example.com"]
+# allow_private_ips = false
+# allow_redirects = false
+# max_memory_bytes = "16MiB"
+# max_invocation_timeout = "5s"
+# max_host_io_calls = 8
+# max_host_alloc_bytes = "4MiB"
+# max_log_entries = 32
+# max_log_bytes = "8KiB"
+# max_artifact_bytes = "4MiB"
+# max_staging_bytes = "16MiB"
+# max_retained_artifacts = 8
+# <<< EXAMPLE_DEPLOY_END

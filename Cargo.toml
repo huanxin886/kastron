@@ -1,0 +1,80 @@
+[package]
+name = "kastron"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/huanxin886/kastron"
+homepage = "https://github.com/huanxin886/kastron"
+documentation = "https://docs.rs/kastron"
+readme = "README.md"
+description = "Security-first modular HTTP API framework built on Axum and Hyper"
+keywords = ["http", "web", "axum", "api", "framework"]
+categories = ["web-programming::http-server", "network-programming", "asynchronous"]
+exclude = ["/verify", "/docs", "/config", "/.github"]
+
+[features]
+default = []
+macros = ["dep:kastron-macros"]
+openapi = []
+auth = ["dep:sha2"]
+logging = ["dep:tracing", "dep:tracing-subscriber"]
+reload = ["dep:arc-swap"]
+full = ["macros", "openapi", "auth", "logging", "reload"]
+
+[dependencies]
+arc-swap = { version = "1.7", optional = true }
+axum = { version = "0.8", default-features = false, features = [
+    "json",
+    "matched-path",
+    "original-uri",
+    "query",
+    "tokio",
+] }
+bytes = "1"
+futures-core = { version = "0.3", default-features = false }
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+httparse = { version = "1.9", default-features = false, features = ["std"] }
+hyper = { version = "1.12", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["http1", "server", "service", "tokio"] }
+kastron-macros = { version = "0.1.0", path = "crates/kastron-macros", optional = true }
+matchit = "0.8"
+pin-project-lite = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = { version = "0.10", default-features = false, features = ["std"], optional = true }
+tokio = { version = "1", default-features = false, features = ["macros", "net", "rt", "sync", "time"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+tower-http = { version = "0.6", default-features = false, features = ["catch-panic"] }
+tower-layer = "0.3"
+tower-service = "0.3"
+tracing = { version = "0.1", default-features = false, features = ["std"], optional = true }
+tracing-subscriber = { version = "0.3", default-features = false, features = [
+    "ansi",
+    "fmt",
+    "json",
+    "registry",
+    "std",
+], optional = true }
+
+[workspace]
+members = [".", "crates/kastron-macros", "crates/kastron-plugin-ipc", "crates/kastron-plugin-wasm", "crates/kastron-cluster", "crates/kastron-pilot-hx", "crates/kastron-deploy", "crates/kastron-config"]
+exclude = ["verify/minimal-consumer", "verify/renamed-consumer"]
+
+[dev-dependencies]
+futures-io = "0.3"
+hmac = "0.12"
+hyper = { version = "1.12", features = ["client", "http1"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+trybuild = "1"
+yamux = "0.14"
+
+[lints.rust]
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+incompatible_msrv = "deny"

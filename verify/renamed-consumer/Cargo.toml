@@ -1,0 +1,20 @@
+[package]
+name = "renamed-consumer"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[workspace]
+
+[dependencies]
+kastron_alias = { package = "kastron", path = "../..", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", default-features = false, features = ["macros", "rt"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+incompatible_msrv = "deny"

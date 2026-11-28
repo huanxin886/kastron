@@ -1,0 +1,79 @@
+package kastron:plugin@1.0.0;
+
+interface types {
+    record header {
+        name: string,
+        value: string,
+    }
+
+    record plugin-request {
+        method: string,
+        path: string,
+        query: option<string>,
+        headers: list<header>,
+        body: list<u8>,
+        caller-subject: option<string>,
+        caller-scheme: option<string>,
+    }
+
+    record plugin-response {
+        status: u16,
+        headers: list<header>,
+        body: list<u8>,
+    }
+
+    record plugin-error {
+        status: u16,
+        code: string,
+        message: string,
+    }
+
+    enum log-level {
+        trace,
+        debug,
+        info,
+        warn,
+        error,
+    }
+
+    record host-http-request {
+        method: string,
+        url: string,
+        headers: list<header>,
+        body: list<u8>,
+    }
+
+    record host-http-response {
+        status: u16,
+        headers: list<header>,
+        body: list<u8>,
+    }
+
+    variant host-error {
+        permission-denied(string),
+        quota-exceeded(string),
+        invalid-argument(string),
+        timeout,
+        cancelled,
+        upstream-failed(string),
+    }
+}
+
+interface host-api {
+    use types.{host-error, host-http-request, host-http-response, log-level};
+
+    log: func(level: log-level, message: string) -> result<_, host-error>;
+    kv-get: func(key: string) -> result<option<list<u8>>, host-error>;
+    http-call: func(req: host-http-request) -> result<host-http-response, host-error>;
+
+    /// 返回当前宿主 Unix 毫秒时间戳；当插件未获得 `allow_clock` 能力授权时固定返回 `0`。
+    now-unix-ms: func() -> u64;
+}
+
+world kastron-handler {
+    use types.{plugin-error, plugin-request, plugin-response};
+
+    import host-api;
+
+    export handle: func(req: plugin-request) -> result<plugin-response, plugin-error>;
+}

@@ -1,0 +1,5 @@
+error: missing required `access` attribute argument (default-deny): specify `access = "public"` or `access = "<scheme>"`
+ --> tests/trybuild/fail/missing_access.rs:1:16
+  |
+1 | #[kastron::get("/missing-access")]
+  |                ^^^^^^^^^^^^^^^^^

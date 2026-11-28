@@ -1,0 +1,51 @@
+[package]
+name = "kastron-plugin-wasm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/huanxin886/kastron"
+homepage = "https://github.com/huanxin886/kastron"
+documentation = "https://docs.rs/kastron-plugin-wasm"
+description = "Zero-unsafe stateless WebAssembly Component isolation runtime for Kastron plugins"
+keywords = ["wasm", "wasmtime", "component-model", "plugin", "sandbox"]
+categories = ["wasm", "web-programming::http-server", "asynchronous"]
+
+[features]
+default = []
+reload = ["kastron/reload"]
+full = ["reload"]
+
+[dependencies]
+bytes = "1"
+http = "1"
+http-body = "1"
+kastron = { version = "0.1.0", path = "../..", default-features = false }
+sha2 = { version = "0.10", default-features = false, features = ["std"] }
+tokio = { version = "1", default-features = false, features = [
+    "macros",
+    "net",
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }
+wasmtime = { version = "32", default-features = false, features = [
+    "async",
+    "component-model",
+    "cranelift",
+    "pooling-allocator",
+    "runtime",
+    "std",
+] }
+
+[dev-dependencies]
+serde_json = "1"
+wat = "1"
+
+[lints.rust]
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+incompatible_msrv = "deny"
