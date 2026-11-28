@@ -616,4 +616,16 @@ async fn h8_sequencer_cancel_safe_pending_compensation_and_seq_exhaustion() {
             ..
         }
     ));
+    assert_eq!(
+        revoke_err.pending_record().map(|r| r.draft.target.as_str()),
+        Some("api_key:overflow")
+    );
+}
+
+#[test]
+fn revoke_audit_error_stays_compact_for_clippy_result_large_err() {
+    assert!(std::mem::size_of::<RevokeAuditError<std::convert::Infallible>>() <= 96);
+    assert!(std::mem::size_of::<RevokeAuditError<std::io::Error>>() <= 96);
+    #[cfg(feature = "auth")]
+    assert!(std::mem::size_of::<RevokeAuditError<crate::auth::api_key::ApiKeyStoreError>>() <= 96);
 }

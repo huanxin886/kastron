@@ -423,24 +423,34 @@ impl AuditSink for InMemoryAuditSink {
 /// [`RevokeAuditError::AuditAppendFailedAfterRevoke`]：待补记录已同步保底留在
 /// [`AuditSequencer`] 队列中，绝不回滚吊销，也不会因调用方取消而丢失待补事件。
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(clippy::large_enum_variant)]
 pub enum RevokeAuditError<E> {
     /// 吊销操作本身失败，凭据状态未变。
     RevokeFailed(E),
     /// 凭据吊销已安全生效且待补记录已同步入队，但当次审计持久化失败。
     AuditAppendFailedAfterRevoke {
         revoked: bool,
-        pending_record: PendingAuditRecord,
+        pending_record: Box<PendingAuditRecord>,
         audit_error: AuditError,
     },
     /// 版本外共享墓碑账本已立即生效且审计记录已同步入队，但底层凭据存储撤销报错。
     ///
     /// 注意：此时凭据已在共享墓碑层面被强制阻断（401），状态已改变，绝不可误当作未生效重试。
     RevokedInLedgerButStoreFailed {
-        pending_record: PendingAuditRecord,
+        pending_record: Box<PendingAuditRecord>,
         store_error: E,
         audit_error: Option<AuditError>,
     },
+}
+
+impl<E> RevokeAuditError<E> {
+    /// 若凭据吊销或共享墓碑已生效并保留了待补审计记录，返回该记录的借用。
+    pub fn pending_record(&self) -> Option<&PendingAuditRecord> {
+        match self {
+            Self::RevokeFailed(_) => None,
+            Self::AuditAppendFailedAfterRevoke { pending_record, .. }
+            | Self::RevokedInLedgerButStoreFailed { pending_record, .. } => Some(pending_record),
+        }
+    }
 }
 
 impl<E: fmt::Display> fmt::Display for RevokeAuditError<E> {
@@ -566,7 +576,7 @@ where
                         last_error: audit_error.as_ref().map(ToString::to_string),
                     });
             Err(RevokeAuditError::RevokedInLedgerButStoreFailed {
-                pending_record,
+                pending_record: Box::new(pending_record),
                 store_error,
                 audit_error,
             })

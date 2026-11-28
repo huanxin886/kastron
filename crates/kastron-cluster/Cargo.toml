@@ -5,7 +5,6 @@ edition = "2024"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/huanxin886/kastron"
-homepage = "https://github.com/huanxin886/kastron"
 documentation = "https://docs.rs/kastron-cluster"
 description = "Managed Master/Worker reverse-tunnel cluster identity, protocol, and non-blocking Yamux transport for Kastron"
 keywords = ["cluster", "mtls", "yamux", "tunnel", "spiffe"]

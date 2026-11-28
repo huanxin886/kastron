@@ -5,7 +5,6 @@ edition = "2024"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/huanxin886/kastron"
-homepage = "https://github.com/huanxin886/kastron"
 documentation = "https://docs.rs/kastron-pilot-hx"
 description = "Kastron single-node SQLite WAL narrow storage and dual-factor API Key + TOTP auth pilot for Hx-Api"
 keywords = ["sqlite", "totp", "auth", "api-key", "http"]

@@ -16,6 +16,7 @@ use http::{HeaderMap, HeaderValue, Request, StatusCode, header};
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1 as client_http1;
 use hyper_util::rt::TokioIo;
+#[cfg(target_os = "windows")]
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -163,6 +164,7 @@ fn spawn_server_child(role_flag: &str) -> ServerProcess {
     ServerProcess { child, addr }
 }
 
+#[cfg(target_os = "windows")]
 #[derive(Deserialize)]
 struct WinMemSample {
     #[serde(rename = "WorkingSet64")]
@@ -205,6 +207,12 @@ fn sample_process_rss_mib(pid: u32) -> Option<(f64, f64)> {
             }
         }
         rss_kib.map(|r| (r / 1024.0, peak_kib.unwrap_or(r) / 1024.0))
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = pid;
+        None
     }
 }
 

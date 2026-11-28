@@ -272,7 +272,7 @@ impl AuditSequencer {
                             });
                     RevokeAuditError::AuditAppendFailedAfterRevoke {
                         revoked,
-                        pending_record: fallback,
+                        pending_record: Box::new(fallback),
                         audit_error: AuditError::WriterClosed {
                             message: "queued revocation flushed without receipt".to_owned(),
                         },
@@ -299,7 +299,7 @@ impl AuditSequencer {
                         });
                 Err(RevokeAuditError::AuditAppendFailedAfterRevoke {
                     revoked,
-                    pending_record,
+                    pending_record: Box::new(pending_record),
                     audit_error,
                 })
             }

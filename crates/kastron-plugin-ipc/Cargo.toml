@@ -5,7 +5,6 @@ edition = "2024"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/huanxin886/kastron"
-homepage = "https://github.com/huanxin886/kastron"
 documentation = "https://docs.rs/kastron-plugin-ipc"
 description = "Out-of-process sandboxed plugin IPC protocol, transport, and sidecar runtime for Kastron"
 keywords = ["ipc", "plugin", "sandbox", "sidecar", "windows"]

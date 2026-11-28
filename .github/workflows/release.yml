@@ -434,6 +434,7 @@ jobs:
           RELEASE_VERSION: ${{ needs.validate-tag.outputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
           if ([string]::IsNullOrWhiteSpace($env:CARGO_REGISTRY_TOKEN)) {
             Write-Error "CARGO_REGISTRY_TOKEN secret is not configured."
             exit 1
@@ -450,15 +451,76 @@ jobs:
             "kastron-config"
           )
 
+          function Test-CratePublished {
+            param([string]$Crate, [string]$Version)
+            $url = "https://crates.io/api/v1/crates/$Crate/$Version"
+            $headers = @{ "User-Agent" = "kastron-release-ci (https://github.com/huanxin886/kastron)" }
+            try {
+              $resp = Invoke-WebRequest -Uri $url -Headers $headers -Method Get -TimeoutSec 20 -SkipHttpErrorCheck
+              return ($resp.StatusCode -eq 200)
+            } catch {
+              Write-Warning "Could not query crates.io API for $Crate@$Version ($($_.Exception.Message)); falling back to cargo publish."
+              return $false
+            }
+          }
+
+          Write-Host "Pre-flight: verifying packaging manifest & file lists for all $($crates.Count) crates..."
           foreach ($crate in $crates) {
-            Write-Host "Publishing $crate@$($env:RELEASE_VERSION)..."
-            cargo publish -p $crate --locked
+            cargo package -p $crate --no-verify --list | Out-Null
             if ($LASTEXITCODE -ne 0) {
-              Write-Error "Failed to publish $crate."
+              Write-Error "cargo package --list failed for $crate."
               exit $LASTEXITCODE
             }
+          }
+
+          foreach ($crate in $crates) {
+            $ver = $env:RELEASE_VERSION
+            if (Test-CratePublished -Crate $crate -Version $ver) {
+              Write-Host "Skipping $crate@$ver (already published on crates.io)."
+              continue
+            }
+
+            $maxAttempts = 5
+            $dryRunOk = $false
+            for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+              Write-Host "Dry-run verifying $crate@$ver (attempt $attempt/$maxAttempts)..."
+              $dryOut = cargo publish -p $crate --dry-run 2>&1
+              $dryExit = $LASTEXITCODE
+              $dryOut | ForEach-Object { Write-Host $_ }
+              if ($dryExit -eq 0) {
+                $dryRunOk = $true
+                break
+              }
+              $dryText = ($dryOut | Out-String)
+              if ($attempt -lt $maxAttempts -and ($dryText -match "no matching package named|failed to select a version")) {
+                Write-Host "Upstream crates.io index may still be propagating; waiting 30s before retry..."
+                Start-Sleep -Seconds 30
+                continue
+              }
+              Write-Error "cargo publish --dry-run failed for $crate@$ver."
+              exit $dryExit
+            }
+            if (-not $dryRunOk) {
+              Write-Error "Dry-run verification exhausted retries for $crate@$ver."
+              exit 1
+            }
+
+            Write-Host "Publishing $crate@$ver..."
+            $pubOut = cargo publish -p $crate 2>&1
+            $pubExit = $LASTEXITCODE
+            $pubOut | ForEach-Object { Write-Host $_ }
+            if ($pubExit -ne 0) {
+              $pubText = ($pubOut | Out-String)
+              if ($pubText -match "already exists|already uploaded") {
+                Write-Host "$crate@$ver is already published on crates.io; continuing idempotently."
+              } else {
+                Write-Error "Failed to publish $crate@$ver."
+                exit $pubExit
+              }
+            }
+
             if ($crate -ne $crates[-1]) {
-              Write-Host "Waiting 30s for crates.io index propagation..."
-              Start-Sleep -Seconds 30
+              Write-Host "Waiting 25s for crates.io index propagation..."
+              Start-Sleep -Seconds 25
             }
           }
