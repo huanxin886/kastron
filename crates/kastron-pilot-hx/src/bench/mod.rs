@@ -91,6 +91,8 @@ pub struct SoakWorkloadConfig {
     pub session_create_rate_limit_per_window: u64,
     pub login_failure_ban_threshold: u32,
     pub secure_cookie: bool,
+    pub wal_write_wait_budget: Option<Duration>,
+    pub wal_busy_timeout: Option<Duration>,
 }
 
 impl Default for SoakWorkloadConfig {
@@ -117,6 +119,8 @@ impl SoakWorkloadConfig {
             session_create_rate_limit_per_window: DEFAULT_SOAK_SESSION_CREATE_RATE_LIMIT,
             login_failure_ban_threshold: DEFAULT_SOAK_LOGIN_BAN_THRESHOLD,
             secure_cookie: true,
+            wal_write_wait_budget: None,
+            wal_busy_timeout: None,
         }
     }
 
@@ -150,6 +154,8 @@ impl SoakWorkloadConfig {
             session_create_rate_limit_per_window: DEFAULT_SOAK_SESSION_CREATE_RATE_LIMIT,
             login_failure_ban_threshold: DEFAULT_SOAK_LOGIN_BAN_THRESHOLD,
             secure_cookie: true,
+            wal_write_wait_budget: None,
+            wal_busy_timeout: None,
         }
     }
 
@@ -223,6 +229,18 @@ impl SoakWorkloadConfig {
         self
     }
 
+    /// 可选覆盖演练存储的 WAL 单次写等待预算（`None` 时保持生产默认 `DEFAULT_WRITE_WAIT_BUDGET`）。
+    pub fn with_wal_write_wait_budget(mut self, budget: Duration) -> Self {
+        self.wal_write_wait_budget = Some(budget);
+        self
+    }
+
+    /// 可选覆盖演练存储的 SQLite `busy_timeout`（`None` 时保持生产默认 `DEFAULT_BUSY_TIMEOUT`）。
+    pub fn with_wal_busy_timeout(mut self, timeout: Duration) -> Self {
+        self.wal_busy_timeout = Some(timeout);
+        self
+    }
+
     pub fn validate(&self) -> PilotResult<()> {
         self.profile.validate()?;
         self.mix.validate()?;
@@ -267,6 +285,26 @@ impl SoakWorkloadConfig {
             return Err(PilotError::invalid_config(
                 "login_failure_ban_threshold must be greater than 0",
             ));
+        }
+        if let Some(budget) = self.wal_write_wait_budget {
+            if budget < Duration::from_millis(1)
+                || budget > Duration::from_secs(30)
+                || budget.subsec_nanos() % 1_000_000 != 0
+            {
+                return Err(PilotError::invalid_config(
+                    "wal_write_wait_budget must be a whole-millisecond duration within 1ms..=30s",
+                ));
+            }
+        }
+        if let Some(timeout) = self.wal_busy_timeout {
+            if timeout < Duration::from_millis(1)
+                || timeout > Duration::from_secs(30)
+                || timeout.subsec_nanos() % 1_000_000 != 0
+            {
+                return Err(PilotError::invalid_config(
+                    "wal_busy_timeout must be a whole-millisecond duration within 1ms..=30s",
+                ));
+            }
         }
         Ok(())
     }

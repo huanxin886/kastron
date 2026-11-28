@@ -225,6 +225,7 @@ impl SingleWriter {
     {
         let (reply_tx, mut reply_rx) = oneshot::channel::<PilotResult<T>>();
         let cancelled = Arc::new(AtomicBool::new(false));
+        let timeout_counted = Arc::new(AtomicBool::new(false));
         let guard = WriteDeadlineGuard {
             deadline,
             cancelled: Arc::clone(&cancelled),
@@ -233,10 +234,15 @@ impl SingleWriter {
         };
         let reply_slot = Arc::new(Mutex::new(Some(reply_tx)));
         let expire_slot = Arc::clone(&reply_slot);
+        let expire_counted = Arc::clone(&timeout_counted);
+        let expire_stats = Arc::clone(&self.stats);
+        let exec_counted = Arc::clone(&timeout_counted);
+        let exec_stats = Arc::clone(&self.stats);
 
         let task = WriteTask {
             guard,
             notify_expired: Box::new(move || {
+                record_write_wait_timeout_once(&expire_counted, &expire_stats);
                 if let Ok(mut slot) = expire_slot.lock() {
                     if let Some(tx) = slot.take() {
                         let _ = tx.send(Err(PilotError::write_wait_timeout(retry_after_secs)));
@@ -245,6 +251,9 @@ impl SingleWriter {
             }),
             exec: Box::new(move |conn: &mut Connection, g: &WriteDeadlineGuard| {
                 let res = op(conn, g);
+                if matches!(res, Err(PilotError::WriteWaitTimeout { .. })) {
+                    record_write_wait_timeout_once(&exec_counted, &exec_stats);
+                }
                 if let Ok(mut slot) = reply_slot.lock() {
                     if let Some(tx) = slot.take() {
                         let _ = tx.send(res);
@@ -269,7 +278,12 @@ impl SingleWriter {
 
         match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), &mut reply_rx).await
         {
-            Ok(Ok(res)) => res,
+            Ok(Ok(res)) => {
+                if matches!(res, Err(PilotError::WriteWaitTimeout { .. })) {
+                    record_write_wait_timeout_once(&timeout_counted, &self.stats);
+                }
+                res
+            }
             Ok(Err(_)) => Err(PilotError::storage_unavailable(StorageErrorKind::Closed, 1)),
             Err(_elapsed) => {
                 // 先置位取消并尝试短等写线程确认：若在置位前已物理提交则如实返回提交结果，
@@ -279,16 +293,12 @@ impl SingleWriter {
                     Ok(Ok(Ok(committed))) => Ok(committed),
                     Ok(Ok(Err(err))) => {
                         if matches!(err, PilotError::WriteWaitTimeout { .. }) {
-                            self.stats
-                                .write_wait_timeouts
-                                .fetch_add(1, Ordering::AcqRel);
+                            record_write_wait_timeout_once(&timeout_counted, &self.stats);
                         }
                         Err(err)
                     }
                     _ => {
-                        self.stats
-                            .write_wait_timeouts
-                            .fetch_add(1, Ordering::AcqRel);
+                        record_write_wait_timeout_once(&timeout_counted, &self.stats);
                         Err(PilotError::write_wait_timeout(retry_after_secs))
                     }
                 }
@@ -423,6 +433,14 @@ impl SingleWriter {
         if let Ok(mut guard) = self.path_lock.lock() {
             let _ = guard.take();
         }
+    }
+}
+
+/// 单笔写任务可能由写线程（队列过期/SQLite BUSY）与调用方超时分支竞态触发超时，
+/// 通过一次性原子标记确保计数在返回 `WriteWaitTimeout` 时立即可见且绝不重复累加。
+fn record_write_wait_timeout_once(counted: &AtomicBool, stats: &WalStats) {
+    if !counted.swap(true, Ordering::AcqRel) {
+        stats.write_wait_timeouts.fetch_add(1, Ordering::AcqRel);
     }
 }
 

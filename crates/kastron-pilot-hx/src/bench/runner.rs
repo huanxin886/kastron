@@ -524,11 +524,17 @@ pub async fn run_2c2g_soak_drill(config: SoakWorkloadConfig) -> PilotResult<Soak
     config.validate()?;
     let (db_path, _temp_guard) = TempDbGuard::resolve_db_path(config.db_path.clone())?;
 
-    let wal_cfg = WalStorageConfig::new(&db_path).with_login_failure_policy(
+    let mut wal_cfg = WalStorageConfig::new(&db_path).with_login_failure_policy(
         DEFAULT_LOGIN_FAILURE_WINDOW,
         config.login_failure_ban_threshold,
         DEFAULT_LOGIN_FAILURE_BAN_DURATION,
     );
+    if let Some(budget) = config.wal_write_wait_budget {
+        wal_cfg = wal_cfg.with_write_wait_budget(budget);
+    }
+    if let Some(busy_timeout) = config.wal_busy_timeout {
+        wal_cfg = wal_cfg.with_busy_timeout(busy_timeout);
+    }
     let storage = Arc::new(SqliteWalStorage::open(wal_cfg)?);
     let catalog_items = default_pilot_catalog_items();
     storage.sync_endpoints(&catalog_items).await?;

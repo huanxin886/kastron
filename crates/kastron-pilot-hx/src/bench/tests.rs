@@ -37,16 +37,31 @@ fn soak_config_rejects_invalid_bounds() {
             .validate()
             .is_err()
     );
+    assert!(
+        SoakWorkloadConfig::quick_smoke()
+            .with_wal_write_wait_budget(Duration::ZERO)
+            .validate()
+            .is_err()
+    );
+    assert!(
+        SoakWorkloadConfig::quick_smoke()
+            .with_wal_busy_timeout(Duration::ZERO)
+            .validate()
+            .is_err()
+    );
 }
 
 #[tokio::test]
 async fn soak_2c2g_drill_runs_end_to_end_with_hot_reload_and_zero_metric_loss() {
+    // 仅在 debug 单元测试中放宽 WAL 写等待预算，避免 CI 共享云盘单次 fsync 抖动误触发 150ms 生产默认阈值。
     let cfg = SoakWorkloadConfig::quick_smoke()
         .with_clock_mode(ClockMode::VirtualClockWriteStress)
         .with_concurrency(8)
         .with_total_requests(Some(160))
         .with_trigger_hot_reload(true)
-        .with_trigger_wal_checkpoint(true);
+        .with_trigger_wal_checkpoint(true)
+        .with_wal_write_wait_budget(Duration::from_secs(2))
+        .with_wal_busy_timeout(Duration::from_secs(2));
 
     let report = run_2c2g_soak_drill(cfg)
         .await
@@ -89,11 +104,14 @@ async fn soak_2c2g_drill_runs_end_to_end_with_hot_reload_and_zero_metric_loss() 
 
 #[tokio::test]
 async fn soak_real_clock_mode_passes_without_virtual_clock_stepping() {
+    // 真实时钟模式预置 256 组初始密钥；在 debug 共享云盘上放宽测试写等待预算，避免单次 fsync 抖动误报超时。
     let cfg = SoakWorkloadConfig::real_clock_2c2g()
         .with_concurrency(4)
         .with_total_requests(Some(80))
         .with_trigger_hot_reload(true)
-        .with_trigger_wal_checkpoint(true);
+        .with_trigger_wal_checkpoint(true)
+        .with_wal_write_wait_budget(Duration::from_secs(2))
+        .with_wal_busy_timeout(Duration::from_secs(2));
 
     let report = run_2c2g_soak_drill(cfg)
         .await

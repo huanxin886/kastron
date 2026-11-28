@@ -416,3 +416,54 @@ async fn session_stores_only_sha256_hash_and_rate_limit_and_ip_ban_work_atomical
 
     let _ = storage.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn write_wait_timeout_from_sqlite_busy_counts_exactly_once() {
+    let temp = TempDbGuard::new("busy_timeout_count_once");
+    // 故意让 SQLite busy_timeout(10ms) 远小于 write_wait_budget(2s)，
+    // 确定性覆盖写线程先于 tokio timeout_at 返回 WriteWaitTimeout 的路径。
+    let cfg = WalStorageConfig::new(&temp.db_path)
+        .with_read_pool_size(2)
+        .with_busy_timeout(Duration::from_millis(10))
+        .with_write_wait_budget(Duration::from_secs(2))
+        .with_metrics_flush_interval(Duration::from_secs(60));
+    let storage = SqliteWalStorage::open(cfg).expect("open wal storage");
+
+    let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let db_path = temp.db_path.clone();
+    let locker = std::thread::spawn(move || {
+        let conn = Connection::open(&db_path).expect("open external locker");
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .expect("acquire external write lock");
+        let _ = locked_tx.send(());
+        let _ = release_rx.recv();
+        let _ = conn.execute_batch("ROLLBACK;");
+    });
+    locked_rx.recv().expect("external lock acquired");
+
+    let seed = ApiKeySeed::from_secret("k_busy_only", "secret_busy");
+    let res = storage.upsert_api_key(&seed).await;
+    assert!(
+        matches!(res, Err(PilotError::WriteWaitTimeout { retry_after_secs }) if retry_after_secs >= 1),
+        "expected WriteWaitTimeout from SQLITE_BUSY, got {res:?}"
+    );
+    assert_eq!(
+        storage.wal_health().write_wait_timeouts,
+        1,
+        "writer-side WriteWaitTimeout must be counted immediately and exactly once"
+    );
+
+    let _ = release_tx.send(());
+    locker.join().expect("join locker");
+    assert!(
+        storage
+            .lookup_api_key("k_busy_only")
+            .await
+            .expect("lookup")
+            .is_none()
+    );
+    assert_eq!(storage.wal_health().write_wait_timeouts, 1);
+
+    let _ = storage.shutdown().await;
+}
